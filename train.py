@@ -794,7 +794,10 @@ def main():
             # decomposed aux (H2): first / router_lb / router_push / block / last
             bd = {k: float(v) for k, v in breakdown.items()}
             line += f" aux_bd=[first={bd['first']:.4f} lb={bd['router_lb']:.4f} push={bd['router_push']:.4f} block={bd['block']:.4f} last={bd['last']:.4f}]"
-        print(line)
+        # flush=True: stdout is block-buffered when not a TTY. Kaggle SIGKILLs at the
+        # 9h limit, so unflushed lines are LOST from the log viewer (v8 lost 1060 steps).
+        # train.log (the file) always had them; only the viewer went missing.
+        print(line, flush=True)
         with open(log_path, "a") as f:
             f.write(line + "\n")
 
@@ -808,7 +811,7 @@ def main():
             out.append(int(nxt[0]))
             ids = np.concatenate([ids, nxt[:, None]], axis=1)[:, -cfg.max_seq_len:]
         text = tokenizer.decode(out)
-        print(f"  sample@{step_}: {text!r}")
+        print(f"  sample@{step_}: {text!r}", flush=True)
         with open(log_path, "a") as f:
             f.write(f"sample@{step_}: {text!r}\n")
 
