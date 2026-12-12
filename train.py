@@ -325,6 +325,14 @@ def build_config(args) -> MoREConfig:
             compute_dtype=getattr(args, "compute_dtype", "bfloat16"),
             max_seq_len=args.seq_len,
         )
+    # 500M preset: 24 flat MSA2 layers, Engram (3,5-gram) at layers 2 and 4.
+    if getattr(args, "config", None) == "500m":
+        from .config import get_500m_config
+        return get_500m_config(
+            max_seq_len=args.seq_len,
+            param_dtype=getattr(args, "param_dtype", "float32"),
+            compute_dtype=getattr(args, "compute_dtype", "float32"),
+        )
     # Engram layer: explicit --engram_layers wins; default MSA idx 2 (3:1).
     # For 2:2 ["kda","kda","msa","msa"] pass --engram_layers 3 (2nd MSA).
     _engram_layers = getattr(args, "engram_layers", None)
@@ -418,7 +426,7 @@ def build_config(args) -> MoREConfig:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default="tinystories", choices=["tinystories", "default", "12b-3840", "12b-4096", "12b"])
+    ap.add_argument("--config", default="tinystories", choices=["tinystories", "default", "500m", "12b-3840", "12b-4096", "12b"])
     ap.add_argument("--hidden_size", type=int, default=None, help="override hidden (12b: 3840/4096; default: 1024)")
     ap.add_argument("--intermediate_size", type=int, default=None, help="override per-expert intermediate (12b default 1024; default-config default 768; 1072 -> ~250M with 2:2)")
     ap.add_argument("--layer_pattern", type=str, default=None, help="csv layer pattern, e.g. 'kda,kda,msa,kda' for legacy 3:1 (default full MSA2)")

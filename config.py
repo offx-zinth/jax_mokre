@@ -138,8 +138,8 @@ class MoREConfig:
         assert self.compute_dtype in ("float32", "bfloat16", "float16")
         # --- Layer pattern: support 4-layer recursion, 48-layer (4*12) and 192-layer (4*48) ---
         # Legacy: 4 layers ["kda","kda","msa","kda"]; Scale: 48 layers (4*12) or 192 layers (4*48) flat unrolled
-        valid_lens = {4, 48, 93, 192}
-        assert len(self.layer_types) in valid_lens, f"layer_types must have 4, 48, 93 or 192 layers, got {len(self.layer_types)}"
+        valid_lens = {4, 24, 48, 93, 192}
+        assert len(self.layer_types) in valid_lens, f"layer_types must have 4, 24, 48, 93 or 192 layers, got {len(self.layer_types)}"
         # Support 'msa' (MSA2), 'msa2' and legacy 'mla' as sparse layers
         self.layer_types = ["msa" if t in ("msa2", "mla") else t for t in self.layer_types]
         n_kda = self.layer_types.count("kda")
@@ -148,6 +148,8 @@ class MoREConfig:
         # For 48 layers: allow flexible 12-36 KDA + 12-36 MSA2 (3:1 default 36+12, full MSA2 0+48)
         if len(self.layer_types) == 4:
             assert n_kda + n_sparse == 4, f"4-layer must have 4 total, got {n_kda} KDA + {n_sparse} sparse"
+        elif len(self.layer_types) == 24:
+            assert n_kda + n_sparse == 24, f"24-layer must have 24 total, got {n_kda} KDA + {n_sparse} sparse"
         elif len(self.layer_types) == 48:
             assert n_kda + n_sparse == 48, f"48-layer must have 48 total, got {n_kda} KDA + {n_sparse} sparse"
         elif len(self.layer_types) == 93:
@@ -218,14 +220,14 @@ class MoREConfig:
         # For flat 48/93/192-layer model, num_layers is len(layer_types).
         # For recursion model, num_layers = num_recursion_blocks * max_recursion_depth
         # where recursion depth is steps over the shared block.
-        if len(self.layer_types) in (48, 93, 192):
+        if len(self.layer_types) in (24, 48, 93, 192):
             return len(self.layer_types)
         return self.num_recursion_blocks * self.max_recursion_depth
 
     @property
     def total_forward_layers(self) -> int:
         """Total transformer layer forward passes (attention+MoE) per token."""
-        if len(self.layer_types) in (48, 93, 192):
+        if len(self.layer_types) in (24, 48, 93, 192):
             # flat unique layers, no recursion sharing
             return len(self.layer_types)
         # recursion: first + block*depth + last is accounted separately, but num_layers is depth*blocks
@@ -263,6 +265,82 @@ def _layer_pattern_93():
 def _split_93():
     # baked 93 fw: 0: block0 4, 1-6: 2x3=24 (4-27), 7-17: 11=44 (28-71), 18-23: 6=24 truncated to 21 (72-92)
     return {"prefix_block0": list(range(0, 4)), "prefix_R_1_6": list(range(4, 28)), "middle_MoR": list(range(28, 72)), "suffix_R_18_23": list(range(72, 93))}
+
+
+def _layer_pattern_24():
+    """24 flat layers, full MSA2."""
+    return ["msa2"] * 24
+
+
+def get_500m_config(
+    hidden_size: int = 1024,
+    intermediate_size: int = 544,
+    num_experts: int = 8,
+    top_k: int = 2,
+    vocab_size: int = 50257,
+    engram_vocab_size: int = 32768,
+    engram_n_embed: int = 512,
+    engram_n_head: int = 8,
+    param_dtype: str = "float32",
+    compute_dtype: str = "float32",
+    max_seq_len: int = 2048,
+) -> "MoREConfig":
+    """500M-class preset: 24 flat MSA2 layers, ~500M params excluding Engram.
+
+    Sizing (H=1024, d_h=128, H_q=H_I=8, d_I=64, E=8 top-2, I=544):
+    embed 51.46M + 25 attn/MoE stacks (first + 24 block) + last MoE + router
+    = 500,339,968 params excluding Engram (analytic; verified exactly on GPU
+    via init_model/count_params). Engram (~36M: vocab 32768, 3- and 5-gram,
+    n_embed 512, 8 heads) is injected at layers 2 and 4 (indices 1, 3).
+    """
+    return MoREConfig(
+        vocab_size=vocab_size,
+        max_seq_len=max_seq_len,
+        hidden_size=hidden_size,
+        intermediate_size=intermediate_size,
+        num_attention_heads=hidden_size // 64,
+        num_key_value_heads=8,
+        head_dim=64,
+        num_recursion_blocks=1,
+        max_recursion_depth=1,
+        layer_types=_layer_pattern_24(),
+        router_hidden_size=128,
+        load_balancing_loss_coef=0.02,
+        recursion_aux_coef=0.07,
+        router_z_loss_coef=0.001,
+        capacity_factor=1.5,
+        num_experts=num_experts,
+        num_shared_experts=1,
+        num_local_experts=num_experts,
+        top_k=top_k,
+        expert_capacity=64,
+        kda_state_size=64,
+        kda_chunk_size=128,
+        msa_block_size=16,
+        msa_topk=128,
+        msa_index_dim=64,
+        msa_kl_coef=0.02,
+        msa2_head_dim=128,
+        msa2_num_heads=hidden_size // 128,
+        msa2_num_kv_heads=1,
+        msa2_rope_dim=64,
+        msa2_index_heads=8,
+        msa2_index_window=4,
+        msa2_lookahead=2,
+        msa2_kl_window=True,
+        param_dtype=param_dtype,
+        compute_dtype=compute_dtype,
+        engram_enabled=True,
+        engram_vocab_size=engram_vocab_size,
+        engram_max_ngram=5,
+        engram_n_embed=engram_n_embed,
+        engram_n_head=engram_n_head,
+        engram_kernel_size=4,
+        engram_seed=0,
+        engram_pad_id=0,
+        engram_layers=[1, 3],
+        engram_ngrams=[3, 5],
+    )
 
 
 def get_12b_config(
