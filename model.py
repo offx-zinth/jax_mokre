@@ -376,7 +376,7 @@ def msa2_forward(cfg, p, x, attention_mask=None, token_mask=None, training=False
     k_win = k_idx_p.reshape(B, Ng, C, DI)              # (B,Ng,C,d_I)
     v_win = kv_p.reshape(B, Ng, C)                     # (B,Ng,C)
     probe = _cast(p["probe"], cd)
-    w_logits = jnp.einsum("gd,bncd->bnc", probe, k_win) * idx_scale
+    w_logits = jnp.einsum("d,bncd->bnc", probe, k_win) * idx_scale
     w_logits = jnp.where(v_win, w_logits, -1e30)
     w_wts = jax.nn.softmax(w_logits, axis=-1) * v_win  # zeros for empty windows
     kbar = jnp.einsum("bnc,bncd->bnd", w_wts, k_win)   # (B,Ng,d_I) compressed keys
