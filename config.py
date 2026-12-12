@@ -289,7 +289,7 @@ def get_500m_config(
 
     Sizing (H=1024, d_h=128, H_q=H_I=8, d_I=64, E=8 top-2, I=544):
     embed 51.46M + 25 attn/MoE stacks (first + 24 block) + last MoE + router
-    = 500,339,968 params excluding Engram (analytic; verified exactly on GPU
+    = 500,327,168 params excluding Engram (verified exactly on GPU via
     via init_model/count_params). Engram (~36M: vocab 32768, 3- and 5-gram,
     n_embed 512, 8 heads) is injected at layers 2 and 4 (indices 1, 3).
     """
