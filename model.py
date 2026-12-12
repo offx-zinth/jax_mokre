@@ -390,8 +390,8 @@ def msa2_forward(cfg, p, x, attention_mask=None, token_mask=None, training=False
     q_pos_all = jnp.arange(S)
     ar_nw = jnp.arange(Nw)
 
-    def _blk_step(b, elems):
-        kb, vb = elems
+    def _blk_step(_, elems):
+        b, kb, vb = elems
         sc = jnp.einsum("bhid,bjd->bhij", q_idx_t, kb) * idx_scale  # (B,H_I,S,Nw)
         # a pooled window is visible once its first token is visible
         starts = (b * Nw + ar_nw) * C                                # (Nw,)
@@ -399,7 +399,7 @@ def msa2_forward(cfg, p, x, attention_mask=None, token_mask=None, training=False
         sc = jnp.where(ok[None, None, :, :] & vb[:, None, None, :], sc, -1e30)
         return None, jnp.max(sc, axis=(1, 3))                         # (B,S)
 
-    _, m_blocks = jax.lax.scan(_blk_step, None, (kbar_blk, wv_blk))
+    _, m_blocks = jax.lax.scan(_blk_step, None, (jnp.arange(Nb), kbar_blk, wv_blk))
     M = m_blocks.transpose(1, 2, 0)                                   # (B,S,Nb)
 
     _, top_idx = jax.lax.top_k(M, k_eff)                              # (B,S,k)
