@@ -225,6 +225,51 @@ def save_state(path, cfg, params, opt_state, step, key):
     print(f"  checkpoint v{CKPT_VERSION} -> {path}")
 
 
+def hf_publish(path, repo, token, keep=3):
+    """Publish a checkpoint to the HF Hub so the NEXT Kaggle version can resume from it.
+
+    Why this exists: /kaggle/working does NOT persist across Kaggle versions, and the
+    Kaggle API cannot fetch a specific version's output (ListKernelSessionOutput has a
+    version_label field the backend rejects with 404). The Hub is the only working
+    transport between sessions -- and it is fast (2.51GB in ~23s).
+
+    Best-effort by design: a failed upload must never kill training.
+    """
+    if not repo or not token:
+        return False
+    name = os.path.basename(path)
+    try:
+        from huggingface_hub import HfApi
+        api = HfApi(token=token)
+        api.upload_file(path_or_fileobj=path, path_in_repo=name, repo_id=repo,
+                        repo_type="model")
+        print(f"  [hf] published {name} -> {repo}", flush=True)
+    except Exception as e:
+        print(f"  [hf] publish FAILED (non-fatal): {type(e).__name__}: {str(e)[:200]}",
+              flush=True)
+        return False
+    # prune old remote copies so the repo doesn't grow without bound (~2.5GB each).
+    # keep the newest `keep`; the local dir already holds 2 as well.
+    try:
+        import re as _re3
+        files = api.list_repo_files(repo, repo_type="model")
+        ck = []
+        for f in files:
+            m = _re3.search(r"ckpt_(\d+)\.pkl$", f)
+            if m:
+                ck.append((int(m.group(1)), f))
+        ck.sort(reverse=True)
+        for _st, _f in ck[keep:]:
+            try:
+                api.delete_file(_f, repo_id=repo, repo_type="model")
+                print(f"  [hf] pruned remote {_f}", flush=True)
+            except Exception:
+                pass
+    except Exception as e:
+        print(f"  [hf] prune skipped ({type(e).__name__})", flush=True)
+    return True
+
+
 def load_state(path):
     with open(path, "rb") as f:
         st = pickle.load(f)
@@ -313,23 +358,21 @@ def build_config(args) -> MoREConfig:
                 print(f"  [dtype] TPU detected, auto compute_dtype=bfloat16 (override with --compute_dtype)")
         except Exception:
             pass
-    # --- 2:2 / 250M / constant-2k overrides (CLI, default = legacy 3:1 200M) ---
-    # --layer_pattern "kda,kda,msa,msa" gives 2:2 (2 KDA + 2 MSA). 2nd MSA = idx 3
-    #   -> use with --engram --engram_layers 3.
+    # --- layer pattern overrides (CLI, default = full MSA2) ---
+    # --layer_pattern "kda,kda,msa,kda" restores the legacy 3:1 KDA:MSA2 mix.
     _lp = getattr(args, "layer_pattern", None)
     if isinstance(_lp, str) and _lp.strip():
         _layer_types = [t.strip().lower() for t in _lp.split(",") if t.strip()]
-        assert len(_layer_types) == 4 and set(_layer_types) <= {"kda", "msa", "mla"}, \
+        assert len(_layer_types) == 4 and set(_layer_types) <= {"kda", "msa", "msa2", "mla"}, \
             f"--layer_pattern must be 4 csv of kda/msa, got {_lp!r}"
-        _layer_types = ["msa" if t == "mla" else t for t in _layer_types]
+        _layer_types = ["msa" if t in ("msa2", "mla") else t for t in _layer_types]
     else:
-        _layer_types = ["kda", "kda", "msa", "kda"]  # legacy 3:1
+        _layer_types = ["msa", "msa", "msa", "msa"]  # full MSA2 (paper MSA2)
     _kda_chunk = int(getattr(args, "kda_chunk_size", 512) or 512)
-    _msa_block = int(getattr(args, "msa_block_size", 128) or 128)
-    _msa_topk = int(getattr(args, "msa_topk", 16) or 16)
+    _msa_block = int(getattr(args, "msa_block_size", 16) or 16)
+    _msa_topk = int(getattr(args, "msa_topk", 128) or 128)
     _msa_dim = int(getattr(args, "msa_index_dim", 128) or 128)
-    # constant-footprint guard: MSA budget = block*topk stays 2k at any seq_len
-    # (128*16=2048). KDA state is recurrent O(1) (B,NH,D) + chunked scan carry.
+    # MSA2 token budget = block*topk stays 2k at any seq_len (16*128=2048, paper).
     if args.config == "tinystories":
         cfg = MoREConfig(
             vocab_size=50257, hidden_size=384, intermediate_size=768,
@@ -378,11 +421,11 @@ def main():
     ap.add_argument("--config", default="tinystories", choices=["tinystories", "default", "12b-3840", "12b-4096", "12b"])
     ap.add_argument("--hidden_size", type=int, default=None, help="override hidden (12b: 3840/4096; default: 1024)")
     ap.add_argument("--intermediate_size", type=int, default=None, help="override per-expert intermediate (12b default 1024; default-config default 768; 1072 -> ~250M with 2:2)")
-    ap.add_argument("--layer_pattern", type=str, default=None, help="csv layer pattern, e.g. 'kda,kda,msa,msa' for 2:2 (default 3:1 kda,kda,msa,kda)")
+    ap.add_argument("--layer_pattern", type=str, default=None, help="csv layer pattern, e.g. 'kda,kda,msa,kda' for legacy 3:1 (default full MSA2)")
     ap.add_argument("--kda_chunk_size", type=int, default=512, help="KDA chunked-scan chunk (1024 for 16k keeps XLA unroll <=16)")
-    ap.add_argument("--msa_block_size", type=int, default=128, help="MSA block size Bk (128*16=2048 constant budget)")
-    ap.add_argument("--msa_topk", type=int, default=16, help="MSA top-k blocks (budget=Bk*topk=2048 constant at any seq_len)")
-    ap.add_argument("--msa_index_dim", type=int, default=128, help="MSA index dim")
+    ap.add_argument("--msa_block_size", type=int, default=16, help="MSA2 block size Bk (16*128=2048 constant budget)")
+    ap.add_argument("--msa_topk", type=int, default=128, help="MSA2 top-k blocks (budget=Bk*topk=2048, paper)")
+    ap.add_argument("--msa_index_dim", type=int, default=128, help="MSA2 index head dim d_I")
     ap.add_argument("--dry_run", action="store_true", help="for 12b: only build config + count params, no training (no local training)")
     ap.add_argument("--seq_len", type=int, default=512, help="For TPU v5e compile: 1024 <3min, 2048 <5min, 4096 <10min, 8192 ~15-30min, 16384 >2h may hit idle timeout")
     ap.add_argument("--batch_size", type=int, default=16, help="Must divide #devices when using pmap (no mesh); with --mesh batch is global")
@@ -571,11 +614,12 @@ def main():
           f"topk={cfg.top_k} layers={len(cfg.layer_types)} depth={cfg.max_recursion_depth} "
           f"blocks={cfg.num_recursion_blocks} dtype={cfg.param_dtype}/{cfg.compute_dtype} "
           f"engram={cfg.engram_enabled} engram_layers={getattr(cfg,'engram_layers',None)} ngrams={getattr(cfg,'engram_ngrams',None)} "
-          f"msa_rope={getattr(cfg,'msa_use_rope',False)} rope_dim={getattr(cfg,'msa_rope_dim',0)}")
+          f"msa2_lookahead={cfg.msa2_lookahead}")
     if cfg.engram_enabled:
         print(f"  Engram: max_ngram={cfg.engram_max_ngram} ngrams={cfg.engram_ngrams} layers={cfg.engram_layers} (only layer 2)")
-    if getattr(cfg,'msa_use_rope',False):
-        print(f"  MSA RoPE: theta={cfg.msa_rope_theta} dim={cfg.msa_rope_dim} (KDA NoPE, MSA RoPE -> MSA compute + MLA retrieval)")
+    _nh2, _ng2, _d2, _dr2, _hi2 = cfg.msa2_head_geometry
+    print(f"  MSA2: Hq={_nh2} Hkv={_ng2} d_h={_d2} d_R={_dr2} d_v={_d2-_dr2} H_I={_hi2} "
+          f"B={cfg.msa_block_size} k={cfg.msa_topk} C={cfg.msa2_index_window} (shared-KV MQA, exp-free indexer)")
     # dry_run for 12B: count params analytically, no allocation / no training (respects 'no local training')
     if getattr(args, "dry_run", False):
         # analytic count without materializing 12B params on CPU (would OOM 40GB)
@@ -584,14 +628,16 @@ def main():
             # use analytic helper
             H, NH, NG, Hd, Inter, E = cfg.hidden_size, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim, cfg.intermediate_size, cfg.num_local_experts
             per_kda = NH*Hd*H + NG*Hd*H + NG*Hd*H + H*NH*Hd + NG*(Hd+1)*H + NG*(Hd+1) + H + NG*Hd
-            per_msa = NH*Hd*H + NG*Hd*H + NG*Hd*H + H*NH*Hd + NG*cfg.msa_index_dim*H + cfg.msa_index_dim*H + H
+            _nh2, _ng2, _d2, _dr2, _hi2 = cfg.msa2_head_geometry
+            _first_is_msa = bool(cfg.layer_types) and cfg.layer_types[0] == "msa"
+            per_msa = _nh2*_d2*H + _ng2*_d2*H + H*_nh2*(_d2-_dr2) + _hi2*cfg.msa_index_dim*H + cfg.msa_index_dim*H + _hi2*cfg.msa_index_dim + 2*cfg.msa_index_dim + H
             per_moe = E*H + E*Inter*H + E*Inter*H + E*H*Inter + Inter*H + Inter*H + H*Inter + H
             per_kda_l = per_kda + per_moe + 2*H
             per_msa_l = per_msa + per_moe + 2*H
             n_kda = cfg.layer_types.count("kda"); n_msa = cfg.layer_types.count("msa")
             total_block = n_kda*per_kda_l + n_msa*per_msa_l
             embed = cfg.vocab_size*H + H
-            first = per_kda + per_moe + 2*H
+            first = (per_msa if _first_is_msa else per_kda) + per_moe + 2*H
             last = per_moe + H
             router = H*cfg.router_hidden_size + cfg.max_recursion_depth*cfg.router_hidden_size + H
             # engram analytic via static
@@ -605,9 +651,9 @@ def main():
             per_kda_a = per_kda + per_moe_a + 2*H
             per_msa_a = per_msa + per_moe_a + 2*H
             active_block = n_kda*per_kda_a + n_msa*per_msa_a
-            active = active_block + embed + (per_kda + per_moe_a + 2*H) + (per_moe_a + H) + router + engram_p
+            active = active_block + embed + ((per_msa if _first_is_msa else per_kda) + per_moe_a + 2*H) + (per_moe_a + H) + router + engram_p
             print(f"  [dry_run] 12B analytic: total={total/1e9:.2f}B  active={active/1e9:.2f}B  engram={engram_p/1e6:.2f}M  (no params materialized, no local training)")
-            print(f"  Layers: 48 (4*12) = 36 KDA +12 MSA, each attn+MoE (16 experts top2), MoR depth 4 in middle (22+4x4+22)")
+            print(f"  Layers: 48 (4*12) = {n_kda} KDA + {n_msa} MSA2, each attn+MoE (16 experts top2), MoR depth 4 in middle (22+4x4+22)")
             print(f"  Hidden {cfg.hidden_size} intermediate {cfg.intermediate_size} experts {cfg.num_experts}x{cfg.top_k} -> active ratio {active/total:.1%}")
         except Exception as e:
             print(f"  [dry_run] analytic failed: {e}")
@@ -900,9 +946,14 @@ def main():
             t0_steps = step
 
         if step % args.ckpt_every == 0:
-            save_state(os.path.join(args.out_dir, f"ckpt_{step}.pkl"), cfg,
+            _ckpt_path = os.path.join(args.out_dir, f"ckpt_{step}.pkl")
+            save_state(_ckpt_path, cfg,
                        params,
                        opt_state, step, rng)
+            # publish to the Hub so the NEXT Kaggle version resumes from here
+            hf_publish(_ckpt_path,
+                       os.environ.get("HF_CKPT_REPO", ""),
+                       os.environ.get("HF_TOKEN", ""))
             # rotation: each ckpt is ~3-4GB (params+Adam); keep newest 2 so a
             # 218k-step run with ckpt_every=1400 (~156 ckpts) can't fill disk.
             try:

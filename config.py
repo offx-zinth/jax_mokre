@@ -7,18 +7,24 @@ class MoREConfig:
     """MoRE (Mixture-of-Recursions) config, pure-JAX port.
 
     Tinystories-scale defaults matching mokre/train.py get_tinystories_config().
-    Architecture: 4-layer shared recursion block, 3:1 KDA:MSA, MoE = FFN,
-    token-choice router, recursion depth up to max_recursion_depth.
+    Architecture: 4-layer shared recursion block, MoE = FFN, token-choice router,
+    recursion depth up to max_recursion_depth.  Every attention layer is MSA2
+    (MiniMax Sparse Attention 2, arXiv:2612.07395); the legacy 3:1 KDA:MSA2 mix
+    is still expressible via layer_types for ablations.
 
-    MSA (MiniMax Sparse Attention) replaces MLA:
-        - Index Branch: per-GQA-group block selection via max-pool over
-          Q_idx * K_idx^T scores (block size = msa_block_size, top-k = msa_topk,
-          always includes local block).
-        - Main Branch: GQA sparse attention over only selected blocks.
-        - Training: KL alignment loss between index distribution and
-          group-averaged main distribution (stop-gradient on teacher & input),
-          weighted by msa_kl_coef. Two-stage warmup is optional via
-          msa_warmup_steps.
+    MSA2:
+        - Main branch: shared-KV MQA.  One cached vector c_j in R^{d_h} per
+          token/layer is both key and value; k_j = [R_j c_j^R ; c_j^N] with
+          partial RoPE over d_R dims, v_j = c_j^N (rotary-free value).
+        - Index branch: H_I index query heads + one shared index key (d_I),
+          index keys compressed C:1 by Softmax Pool, blocks scored exp-free
+          (max over heads and pooled keys), Top-k + forced local block,
+          selection shared by all query heads.
+        - Training: grouped per-head KL distillation with a shared L2 normalizer
+          (Eq. 10-12), window-level when keys are compressed (Eq. 18),
+          weighted by msa_kl_coef.
+        - Lookahead: the indexer of layer n reads the detached pre-MoE residual
+          of layer n - msa2_lookahead (paper m=2).
     """
 
     vocab_size: int = 50257        # GPT-2
@@ -32,7 +38,7 @@ class MoREConfig:
 
     num_recursion_blocks: int = 1
     max_recursion_depth: int = 4
-    layer_types: list = field(default_factory=lambda: ["kda", "kda", "msa", "kda"])
+    layer_types: list = field(default_factory=lambda: ["msa", "msa", "msa", "msa"])  # full MSA2
 
     router_hidden_size: int = 64
     load_balancing_loss_coef: float = 0.02  # doubled from 0.01 to fix MoE load imbalance (mi*P ~1/E, needs ~0.02 to be non-negligible vs CE ~3)
@@ -50,25 +56,36 @@ class MoREConfig:
     kda_chunk_size: int = 128      # chunked associative_scan with carry (128-256 for S=2048/8192)
     kda_use_nope: bool = True
 
-    # --- MSA (MiniMax Sparse Attention) ---
-    # Replaces MLA.  GQA-based block-sparse attention:
-    #   * Index branch: Q_idx (per-GQA-group, dim=msa_index_dim) + K_idx (shared)
-    #     scores pooled to block level (max) and top-k selected per group.
-    #   * Main branch: exact sparse attention over selected blocks only.
-    #   * KL alignment loss (see model.msa_forward) weighted by msa_kl_coef.
-    msa_block_size: int = 128      # Bk, tokens per block (attention budget 2048 => topk=16)
-    msa_topk: int = 16             # k, blocks selected per query per group (budget = k*Bk = 2048 tokens)
-    msa_index_dim: int = 32        # d_idx, index head dim (paper: 64-128)
-    msa_kl_coef: float = 0.01      # lambda for KL(teacher || index) aux loss
+    # --- MSA2 (MiniMax Sparse Attention 2, arXiv:2612.07395) ---
+    # Replaces MSA v1.  Two branches:
+    #   * Main: shared-KV MQA.  One cached vector c_j in R^{d_h} per token/layer
+    #     serves as both key and value: k_j = [R_j c_j^R ; c_j^N] (partial RoPE
+    #     over d_R dims), v_j = c_j^N (rotary-free value, d_v = d_h - d_R).
+    #   * Index: H_I index query heads + one shared index key (d_I).  Keys are
+    #     compressed C:1 along the sequence with Softmax Pool (learnable probe),
+    #     blocks scored exp-free (max over heads and pooled keys), Top-k + local
+    #     block, selection shared by all query heads.
+    #   * Training: grouped per-head KL distillation of the main attention onto
+    #     the index heads with a shared log-normalizer (window-level when keys are
+    #     compressed, local block excluded), weighted by msa_kl_coef.
+    #   * Lookahead: the indexer of layer n reads the detached pre-MoE residual of
+    #     layer n - msa2_lookahead (paper m=2); the main branch reads x_n.
+    msa_block_size: int = 16       # B: tokens per sparse block (paper B=16)
+    msa_topk: int = 32             # k: blocks per query (budget k*B; paper 128*16=2048)
+    msa_index_dim: int = 64        # d_I, index head dim (paper 128 at frontier scale)
+    msa_kl_coef: float = 0.02      # lambda for the KL distillation aux loss
     msa_warmup_steps: int = 0      # 0 = sparse from step 0; >0 = full attn warmup
-    # --- MSA RoPE (Qwen/MLA retrieval + MSA sparse compute) ---
-    # True = apply RoPE to main branch Q/K (head_dim), keeping block-sparse top-k.
-    # Index branch can stay NoPE (pure learned block scoring) to keep compute cheap.
-    msa_use_rope: bool = True      # enable RoPE on MSA main Q/K for retrieval (MLA-like)
-    msa_rope_theta: float = 10000.0
-    msa_rope_dim: int = 64         # rotary dim <= head_dim (64 as in template), rest NoPE
+    msa_rope_theta: float = 10000.0  # shared RoPE theta (main keys + index q/k)
+    msa2_head_dim: Optional[int] = None      # d_h; None -> 2 * head_dim (paper 256)
+    msa2_num_heads: Optional[int] = None     # H_q; None -> hidden_size // d_h
+    msa2_num_kv_heads: int = 1               # H_kv = 1 (shared-KV MQA, paper)
+    msa2_rope_dim: int = 64                  # d_R rotary dims of c_j (rest is the value)
+    msa2_index_heads: Optional[int] = None   # H_I; None -> largest divisor of H_q <= 16
+    msa2_index_window: int = 4               # C: Softmax-Pool window (C keys -> 1)
+    msa2_lookahead: int = 2                  # m: indexer input = pre-MoE residual of layer n-m
+    msa2_kl_window: bool = True              # window-level KL when index keys are compressed
 
-    # Legacy MLA fields kept for checkpoint compat (unused when layer_types uses msa)
+    # Legacy MLA fields kept for checkpoint compat (unused: MLA/MSA were replaced)
     mla_qk_latent_dim: int = 64
     mla_v_latent_dim: int = 64
 
@@ -123,28 +140,34 @@ class MoREConfig:
         # Legacy: 4 layers ["kda","kda","msa","kda"]; Scale: 48 layers (4*12) or 192 layers (4*48) flat unrolled
         valid_lens = {4, 48, 93, 192}
         assert len(self.layer_types) in valid_lens, f"layer_types must have 4, 48, 93 or 192 layers, got {len(self.layer_types)}"
-        # Support both 'msa' (new) and 'mla' (legacy checkpoint) as sparse layers
+        # Support 'msa' (MSA2), 'msa2' and legacy 'mla' as sparse layers
+        self.layer_types = ["msa" if t in ("msa2", "mla") else t for t in self.layer_types]
         n_kda = self.layer_types.count("kda")
-        n_sparse = self.layer_types.count("msa") + self.layer_types.count("mla")
-        # For 4 layers: allow 0-3 KDA + 1-4 MSA (3:1 default, 4 MSA for recall-precise)
-        # For 48 layers: allow flexible 12-36 KDA + 12-36 MSA (3:1 default 36+12, recall-precise 12+36 or 0+48)
+        n_sparse = self.layer_types.count("msa")
+        # For 4 layers: allow 0-4 KDA + 0-4 MSA2 (full MSA2 = 0 KDA for the 4-layer model)
+        # For 48 layers: allow flexible 12-36 KDA + 12-36 MSA2 (3:1 default 36+12, full MSA2 0+48)
         if len(self.layer_types) == 4:
-            assert n_kda + n_sparse == 4 and n_sparse >= 1, f"4-layer must have 4 total with >=1 sparse, got {n_kda} KDA + {n_sparse} sparse"
+            assert n_kda + n_sparse == 4, f"4-layer must have 4 total, got {n_kda} KDA + {n_sparse} sparse"
         elif len(self.layer_types) == 48:
-            assert n_kda + n_sparse == 48 and n_sparse >= 12, f"48-layer must have 48 total with >=12 sparse, got {n_kda} KDA + {n_sparse} sparse"
+            assert n_kda + n_sparse == 48, f"48-layer must have 48 total, got {n_kda} KDA + {n_sparse} sparse"
         elif len(self.layer_types) == 93:
-            assert n_kda + n_sparse == 93 and n_sparse >= 23, f"93-layer must have 93 total with >=23 sparse, got {n_kda} KDA + {n_sparse} sparse"
+            assert n_kda + n_sparse == 93, f"93-layer must have 93 total, got {n_kda} KDA + {n_sparse} sparse"
         else:  # 192
-            assert n_kda + n_sparse == 192 and n_sparse >= 48, f"192-layer must have 192 total with >=48 sparse, got {n_kda} KDA + {n_sparse} sparse"
-        # Normalize legacy 'mla' -> 'msa' for forward compat
-        self.layer_types = ["msa" if t == "mla" else t for t in self.layer_types]
+            assert n_kda + n_sparse == 192, f"192-layer must have 192 total, got {n_kda} KDA + {n_sparse} sparse"
         assert self.hidden_size == self.num_attention_heads * self.head_dim
         assert self.num_attention_heads % self.num_key_value_heads == 0
         self.num_local_experts = self.num_local_experts or self.num_experts
-        # MSA sanity
+        # MSA2 sanity
         assert self.msa_block_size >= 8 and self.msa_block_size <= 512
         assert self.msa_topk >= 1
         assert self.msa_index_dim >= 8
+        assert self.msa2_index_window >= 1
+        assert self.msa_block_size % self.msa2_index_window == 0, \
+            f"msa_block_size ({self.msa_block_size}) must be a multiple of msa2_index_window ({self.msa2_index_window})"
+        assert self.msa2_lookahead >= 0
+        assert self.msa2_num_kv_heads >= 1
+        # resolve + validate the shared-KV MQA head geometry once, up front
+        self.msa2_head_geometry
         # Engram sanity
         if self.engram_enabled:
             assert self.engram_max_ngram in (2, 3, 4, 5), "Engram supports 2..5"
@@ -163,6 +186,32 @@ class MoREConfig:
             if self.engram_layers is not None:
                 assert all(0 <= i < len(self.layer_types) for i in self.engram_layers), \
                     f"engram_layers {self.engram_layers} out of range 0..{len(self.layer_types)-1}"
+
+    @property
+    def msa2_head_geometry(self):
+        """Resolve MSA2 head geometry -> (H_q, H_kv, d_h, d_R, H_I).
+
+        Defaults follow the paper's scaling rule: d_h = 2 * head_dim (256 at the
+        12B presets, 128 for the tiny model), H_q = hidden_size // d_h, shared-KV
+        MQA (H_kv = 1), d_R = 64 rotary dims (value keeps d_h - d_R).
+        """
+        H = self.hidden_size
+        d = self.msa2_head_dim or 2 * self.head_dim
+        nh = self.msa2_num_heads or max(1, H // d)
+        assert nh * d == H, (
+            f"MSA2 needs hidden_size == H_q * d_h, got {H} != {nh} * {d} "
+            f"(set msa2_head_dim / msa2_num_heads explicitly)")
+        ng = self.msa2_num_kv_heads
+        assert nh % ng == 0, f"H_q ({nh}) must be divisible by H_kv ({ng})"
+        dr = min(self.msa2_rope_dim, d)
+        if dr % 2 == 1:
+            dr -= 1
+        assert dr >= 0 and d - dr >= 8, f"MSA2 value dim too small: d_h={d}, d_R={dr}"
+        hi = self.msa2_index_heads
+        if hi is None:
+            hi = max(h for h in range(1, 17) if nh % h == 0)
+        assert nh % hi == 0, f"H_q ({nh}) must be divisible by H_I ({hi}) for grouped KL"
+        return nh, ng, d, dr, hi
 
     @property
     def num_layers(self) -> int:
@@ -187,67 +236,28 @@ class MoREConfig:
 # 12B scale presets  (hidden 3840 or 4096, 48 layers = 4*12, 16 experts top2, 2/3/5-gram on layer 2)
 # ----------------------------------------------------------------
 def _layer_pattern_48():
-    """Return 48-layer pattern: 4-layer block repeated 12 times (3 KDA +1 MSA per block)."""
-    base = ["kda", "kda", "msa", "kda"]
-    return base * 12  # 36 KDA +12 MSA
+    """Return 48-layer pattern: 4-layer block repeated 12 times (full MSA2, paper MSA2)."""
+    return ["msa2"] * 48
+
+
+def _layer_pattern_48_kda31():
+    """Legacy 3:1 KDA:MSA block repeated 12 times (36 KDA + 12 MSA2), for ablations."""
+    return ["kda", "kda", "msa", "kda"] * 12
 
 
 def _layer_pattern_48_middle6():
-    """12 blocks = 3 prefix + 6 middle (recursive) + 3 suffix. Block0 is 2:2 msa,msa,kda,kda per request."""
-    blocks = []
-    for i in range(12):
-        if i == 0:
-            blocks.extend(["msa", "msa", "kda", "kda"])  # 2:2 first block
-        else:
-            blocks.extend(["kda", "kda", "msa", "kda"])  # 3:1 rest
-    # 12*4=48: 2*MSA+2*KDA in block0 + 11* (3KDA+1MSA) = 35 KDA +13 MSA (was 36+12)
-    return blocks
+    """12 blocks = 3 prefix + 6 middle (recursive) + 3 suffix, full MSA2."""
+    return ["msa2"] * 48
 
 
 def _layer_pattern_192():
-    """48 blocks = 12 prefix + 24 middle + 12 suffix = 192 layers. Block0 2:2, rest 3:1."""
-    blocks = []
-    for i in range(48):
-        if i == 0:
-            blocks.extend(["msa", "msa", "kda", "kda"])
-        else:
-            blocks.extend(["kda", "kda", "msa", "kda"])
-    # 48*4=192: 140 KDA +52 MSA (block0 2:2 + 47*3:1)
-    return blocks
+    """48 blocks = 12 prefix + 24 middle + 12 suffix = 192 layers, full MSA2."""
+    return ["msa2"] * 192
 
 
 def _layer_pattern_93():
-    """93 layers baked: block0 unique 2:2, blocks1-6 =2 distinct x3 forced R, blocks7-17 =11 MoR, blocks18-23 =3 distinct x2 forced R =>96 fw truncated to 93."""
-    # distinct patterns (will be expanded as forwards for now, weight tying later)
-    b0 = ["msa", "msa", "kda", "kda"]  # block0 1x
-    bA = ["kda", "kda", "msa", "kda"]  # for 1-6: 2 distinct A,B
-    bB = ["kda", "kda", "msa", "kda"]
-    # expand forced R: 2 distinct x3 =6 blocks (24 fw)
-    prefix_mid = []
-    for _ in range(3):
-        prefix_mid.extend(bA)
-    for _ in range(3):
-        prefix_mid.extend(bB)
-    # middle 11 blocks MoR distinct 44 fw
-    middle = []
-    for _ in range(11):
-        middle.extend(["kda", "kda", "msa", "kda"])
-    # suffix 3 distinct x2 =6 blocks (24 fw) C,D,E
-    bC = ["kda", "kda", "msa", "kda"]
-    bD = ["kda", "kda", "msa", "kda"]
-    bE = ["kda", "kda", "msa", "kda"]
-    suffix = []
-    for _ in range(2):
-        suffix.extend(bC)
-    for _ in range(2):
-        suffix.extend(bD)
-    for _ in range(2):
-        suffix.extend(bE)
-    fw = b0 + prefix_mid + middle + suffix  # 4+24+44+24=96
-    # truncate to 93 as requested (drop last 3 of suffix)
-    fw = fw[:93]
-    # 69 KDA+24 MSA =93, 93*8=744 vs 192*8=1536
-    return fw
+    """93 layers, full MSA2 (69 fw prefix/suffix + 11 MoR blocks)."""
+    return ["msa2"] * 93
 
 
 def _split_93():
@@ -296,7 +306,8 @@ def get_12b_config(
         num_key_value_heads=num_kv,
         head_dim=head_dim,
         # 48 layers (4*12): 3 prefix + 6 middle recursive + 3 suffix = 12 blocks.
-        # Block0 is 2:2 msa,msa,kda,kda per request; rest 3:1. Middle 6 blocks (layers 12-35) are MoR depth-4.
+        # Full MSA2 in every attention layer (paper MSA2); the middle 6 blocks
+        # (layers 12-35) are MoR depth-4.
         num_recursion_blocks=6,
         max_recursion_depth=4,
         layer_types=_layer_pattern_48_middle6(),
@@ -312,10 +323,18 @@ def get_12b_config(
         expert_capacity=64,
         kda_state_size=head_dim,
         kda_chunk_size=128,
-        msa_block_size=128,
-        msa_topk=16,
-        msa_index_dim=128,
-        msa_kl_coef=0.01,
+        msa_block_size=16,          # paper MSA2: B = 16-token blocks
+        msa_topk=128,               # k * B = 2048-token budget (paper)
+        msa_index_dim=128,          # d_I = 128 (paper)
+        msa_kl_coef=0.02,
+        msa2_head_dim=2 * head_dim,  # d_h = 256 (paper: 2x the 128 head of MSA)
+        msa2_num_heads=hidden_size // (2 * head_dim),
+        msa2_num_kv_heads=1,         # shared-KV MQA
+        msa2_rope_dim=64,            # d_R = 64, rotary-free value = d_v = 192
+        msa2_index_heads=16,         # H_I = 16 index query heads
+        msa2_index_window=4,         # Softmax Pool 4:1 index-key compression
+        msa2_lookahead=2,            # layer lookahead m = 2 (pre-MoE residual)
+        msa2_kl_window=True,
         param_dtype=param_dtype,
         compute_dtype=compute_dtype,
         # Engram: 2,3,5-gram only on layer 2 (index 1, prefix)
@@ -341,7 +360,7 @@ def get_12b_4096_config(**kw) -> "MoREConfig":
 
 
 def get_93l_config(hidden_size: int = 3840, num_experts: int = 8, **kw) -> "MoREConfig":
-    """93 layers 69KDA+24MSA, 8 experts top2 => 744 experts (vs 192*8=1536). 6 prefix(24)+11 middle(44)+6 suffix(24)+1."""
+    """93 layers, full MSA2, 8 experts top2 => 744 experts (vs 192*8=1536). 6 prefix(24)+11 middle(44)+6 suffix(24)+1."""
     cfg = get_12b_config(hidden_size=hidden_size, num_experts=num_experts, **kw)
     cfg.layer_types = _layer_pattern_93()
     cfg.num_recursion_blocks = 11  # middle 11 blocks (44 layers) recursive depth4

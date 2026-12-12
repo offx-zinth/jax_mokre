@@ -6,19 +6,27 @@ dicts / lists / arrays.
 Architecture:
     embed -> first layer (KDA + MoE) -> router -> [recursion block]^Nr
         -> last layer (MoE) -> lm head (tied to embed)
-    block layers: KDA / KDA / MSA / KDA, each = attention + MoE FFN.
+    default block layers: all MSA2 (4-layer model); 3:1 KDA:MSA2 still available.
 
 The KDA recurrence is vectorized with jax.lax.associative_scan (RESEARCH.md)
 instead of the torch Python loop.
 
-MSA (MiniMax Sparse Attention) replaces MLA (DeepSeek-V2).  MSA is a
-GQA-based block-sparse attention (MiniMax-M3, arXiv:2606.13392):
-    * Index Branch: per-GQA-group light scoring (Q_idx*K_idx) pooled to
-      block level via max, Top-k per group (plus forced local block).
-    * Main Branch: exact sparse softmax over only selected blocks.
-    * Training: KL( stopgrad(teacher) || index ) over selected tokens,
-      weighted by msa_kl_coef, gradient isolated to index projections via
-      stopgrad(input).
+Attention is MSA2 (MiniMax Sparse Attention 2, arXiv:2612.07395), which replaces
+both MLA (DeepSeek-V2) and MSA v1 (MiniMax-M3, arXiv:2606.13392):
+    * Main Branch: shared-KV MQA.  One cached vector c_j in R^{d_h} per token and
+      layer is both key and value: k_j = [R_j c_j^R ; c_j^N] with partial RoPE
+      over d_R dims, v_j = c_j^N (rotary-free value, d_v = d_h - d_R).  All H_q
+      query heads attend over the selected token set.
+    * Index Branch: H_I index query heads + one shared index key of dim d_I.
+      Keys are compressed C:1 along the sequence with Softmax Pool (learnable
+      probe), and blocks are scored exp-free: max over the H_I heads and pooled
+      keys, Top-k plus the forced local block, shared by all query heads.
+    * Training: grouped per-head KL distillation of the main attention onto the
+      index heads with a shared log-normalizer (window-level when keys are
+      compressed; local block excluded), weighted by msa_kl_coef, gradient
+      isolated to the index projections via stopgrad(input).
+    * Lookahead: the indexer of layer n reads the detached pre-MoE residual of
+      layer n - msa2_lookahead (paper m=2).
 """
 
 from __future__ import annotations
@@ -219,388 +227,309 @@ def kda_forward(cfg, p, x, token_mask=None):
     return lin(out_c, o_w_c).astype(x.dtype)
 
 
-# ------------------------------------------------------------------- MSA
-# MiniMax Sparse Attention (MiniMax-M3, arXiv:2606.13392)
-# Index Branch: Q_idx (per-GQA-group) + K_idx (shared, 1 head) -> block max-pool -> Top-k
-# Main Branch: sparse attention over selected blocks only.
-# Training: KL(stopgrad(teacher) || index) aux loss.
+# ------------------------------------------------------------------- MSA2
+# MiniMax Sparse Attention 2 (arXiv:2612.07395), scaled port.
+#
+# Main branch: shared-KV MQA.  One cached vector c_j in R^{d_h} per token and
+#   layer serves as both key and value:
+#       k_j = [R_j c_j^R ; c_j^N]   (partial RoPE over d_R dims)
+#       v_j = c_j^N                 (rotary-free value, d_v = d_h - d_R)
+#   All H_q query heads read the same token set selected by the index branch.
+#
+# Index branch: H_I index query heads + one shared index key of dim d_I.
+#   Index keys are compressed C:1 along the sequence with Softmax Pool
+#   (learnable per-layer probe q_hat):
+#       w_j     = softmax_{j in W_g}(<q_hat, k_j^I> / sqrt(d_I))
+#       kbar_g  = sum_{j in W_g} w_j k_j^I
+#   Blocks are scored exp-free (max over the H_I heads and the pooled keys),
+#   Top-k blocks are kept per query plus the forced local block, and the
+#   selection is shared by all query heads.
+#
+# Training: grouped per-head KL distillation of the (stop-grad) main attention
+#   onto the index heads with a shared log-normalizer Lbar = log mean_h exp(L_h)
+#   (Eq. 10-12).  With compressed keys the objective is applied at window
+#   granularity (Eq. 18); the local block is excluded from both sides.
+#
+# Lookahead: the indexer of layer n reads the detached pre-MoE residual of layer
+#   n - m  (paper m = 2); the main branch still reads x_n.
 
-def init_msa(cfg, key):
-    k = jax.random.split(key, 6)
-    H, NH, NG, D = cfg.hidden_size, cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
-    d_idx = cfg.msa_index_dim
+def _msa2_dims(cfg):
+    """Resolve (H_q, H_kv, d_h, d_R, d_v, H_I, d_I, C) for MSA2."""
+    nh, ng, d, dr, hi = cfg.msa2_head_geometry
+    return nh, ng, d, dr, d - dr, hi, int(cfg.msa_index_dim), int(cfg.msa2_index_window)
+
+
+def _cast(w, dtype):
+    return w.astype(dtype) if w.dtype != dtype else w
+
+
+def _rmsnorm_last(x, w, eps=EPS):
+    """RMSNorm over the last axis with a weight that broadcasts (e.g. per-head w)."""
+    orig = x.dtype
+    xf = x.astype(jnp.float32) if x.dtype != jnp.float32 else x
+    wf = w.astype(jnp.float32) if w.dtype != jnp.float32 else w
+    out = xf * jax.lax.rsqrt(jnp.mean(xf * xf, axis=-1, keepdims=True) + eps) * wf
+    return out.astype(orig)
+
+
+def init_msa2(cfg, key):
+    H = cfg.hidden_size
+    NH, NG, D, DR, DV, HI, DI, C = _msa2_dims(cfg)
     std = cfg.initializer_range
     pd = _param_dtype(cfg)
+    k = jax.random.split(key, 8)
     return {
+        # main branch: shared-KV MQA
         "q_w": init_linear(k[0], NH * D, H, std, pd),
-        "k_w": init_linear(k[1], NG * D, H, std, pd),
-        "v_w": init_linear(k[2], NG * D, H, std, pd),
-        "o_w": init_linear(k[3], H, NH * D, std, pd),
-        # Index branch: Q_idx per GQA group (NG * d_idx), K_idx shared (1 * d_idx)
-        "q_idx_w": init_linear(k[4], NG * d_idx, H, std, pd),
-        "k_idx_w": init_linear(k[5], d_idx, H, std, pd),
+        "kv_w": init_linear(k[1], NG * D, H, std, pd),
+        "o_w": init_linear(k[2], H, NH * DV, std, pd),
+        # index branch
+        "q_idx_w": init_linear(k[3], HI * DI, H, std, pd),
+        "k_idx_w": init_linear(k[4], DI, H, std, pd),
+        "q_idx_norm_w": jnp.ones((HI, DI), dtype=pd),
+        "k_idx_norm_w": jnp.ones((DI,), dtype=pd),
+        # Softmax-Pool probe.  Zero => uniform (AvgPool) pooling at init; the
+        # within-window weighting is learned by the window-level KL (paper 3.4.2).
+        "probe": jnp.zeros((DI,), dtype=pd),
         "norm_w": jnp.ones((H,), dtype=pd),
     }
 
 
-# Legacy wrappers — keep `init_mla` / `mla_forward` importable for old ckpts
-def init_mla(cfg, key):  # pragma: no cover
-    return init_msa(cfg, key)
-
-
-def msa_forward(cfg, p, x, attention_mask=None, token_mask=None, training=False):
-    """MiniMax Sparse Attention forward.
+def msa2_forward(cfg, p, x, attention_mask=None, token_mask=None, training=False,
+                 lookahead_x=None):
+    """MSA2 forward.
 
     Args:
-        cfg: MoREConfig with msa_* fields.
-        p: params dict from init_msa.
-        x: (B,S,H) input.
-        attention_mask: (B,S) 1 for valid, 0 for pad (optional).
+        cfg: MoREConfig with MSA2 fields.
+        p: params from init_msa2.
+        x: (B,S,H) layer input, already pre-normed by the caller is NOT assumed.
+        attention_mask: (B,S) 1 for valid tokens, 0 for padding (optional).
         token_mask: (B,S) 1 for tokens active at this recursion step (optional).
-        training: if True, also compute KL aux loss for the index branch.
+        training: if True, also return the KL distillation aux loss.
+        lookahead_x: (B,S,H) pre-MoE residual of layer n-m for the indexer
+            (optional; None -> the indexer reads its own layer input).
 
     Returns:
-        out: (B,S,H) projected sparse attention output.
-        aux: scalar KL loss (0 if not training or no valid support).
+        out: (B,S,H)
+        aux: scalar KL loss (0 when not training).
     """
     B, S, H = x.shape
-    NH, NG, D = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
+    NH, NG, D, DR, DV, HI, DI, C = _msa2_dims(cfg)
     G = NH // NG
-    Bk = cfg.msa_block_size
-    k_req = cfg.msa_topk
-    d_idx = cfg.msa_index_dim
-    scale = D ** -0.5
-    idx_scale = d_idx ** -0.5
-
-    xn = rmsnorm(x, p["norm_w"], cfg.rms_norm_eps)
-
-    # ---- Main branch QKV ----
-    q_main = lin(xn, p["q_w"]).reshape(B, S, NH, D) * scale
-    k_main = lin(xn, p["k_w"]).reshape(B, S, NG, D)
-    v_main = lin(xn, p["v_w"]).reshape(B, S, NG, D)
-    # RoPE on main Q/K for retrieval (MLA-like) while keeping MSA block-sparse compute
-    if getattr(cfg, "msa_use_rope", False):
-        rope_dim = getattr(cfg, "msa_rope_dim", 64)
-        rope_theta = getattr(cfg, "msa_rope_theta", 10000.0)
-        # clamp rope_dim <= D and even
-        rope_dim = min(rope_dim, D)
-        if rope_dim % 2 == 1:
-            rope_dim -= 1
-        if rope_dim > 0:
-            cos, sin = _build_rope_cos_sin(S, D, rope_dim, rope_theta, dtype=xn.dtype)
-            q_main = _apply_rope(q_main, cos, sin)
-            k_main = _apply_rope(k_main, cos, sin)
-
-    # ---- Index branch (stop-gradient on input, Eq. 11) ----
-    x_idx = jax.lax.stop_gradient(xn)
-    q_idx = lin(x_idx, p["q_idx_w"]).reshape(B, S, NG, d_idx)  # per-group
-    k_idx = lin(x_idx, p["k_idx_w"]).reshape(B, S, d_idx)       # shared
-
-    # ---- Small S: dense path (exact, cheap) ----
-    # For S<=1024 keep original dense implementation; for larger S use
-    # memory-bounded chunked path that never materializes full (S,S).
-    # This implements the block-sparse kernel: top-k on pooled block scores
-    # then query-chunked sparse attention over selected blocks only.
-    if S <= 1024:
-        # S_idx : (B, NG, S_q, S_k)
-        q_idx_t = jnp.transpose(q_idx, (0, 2, 1, 3))  # (B,NG,S,d_idx)
-        S_idx = jnp.einsum("bgid,bjd->bgij", q_idx_t, k_idx) * idx_scale  # (B,NG,S,S)
-
-        # causal mask for index scores (j <= i)
-        causal = jnp.tril(jnp.ones((S, S), dtype=bool))  # (S,S) True if j <= i
-        S_idx = jnp.where(causal[None, None, :, :], S_idx, -1e30)
-
-        # mask invalid keys (padding / frozen) so their block max stays -inf
-        if attention_mask is not None:
-            key_valid = (attention_mask != 0)  # (B,S) bool
-            S_idx = jnp.where(key_valid[:, None, None, :], S_idx, -1e30)
-        if token_mask is not None:
-            key_active = (token_mask != 0)  # (B,S) bool
-            S_idx = jnp.where(key_active[:, None, None, :], S_idx, -1e30)
-
-        # ---- Block max-pool: (B,NG,S,S) -> (B,NG,S,Nb) ----
-        Nb = (S + Bk - 1) // Bk
-        pad_len = Nb * Bk - S
-        if pad_len > 0:
-            S_idx_padded = jnp.pad(S_idx, ((0, 0), (0, 0), (0, 0), (0, pad_len)),
-                                   constant_values=-1e30)
-        else:
-            S_idx_padded = S_idx
-        # S_idx_padded: (B,NG,S, Nb*Bk) -> (B,NG,S,Nb,Bk)
-        S_reshaped = S_idx_padded.reshape(B, NG, S, Nb, Bk)
-        M = jnp.max(S_reshaped, axis=-1)  # (B,NG,S,Nb)
-
-        # ---- Top-k per query per group ----
-        k_eff = k_req if k_req <= Nb else Nb
-        if k_eff < 1:
-            k_eff = 1
-        _, top_idx = jax.lax.top_k(M, k_eff)  # (B,NG,S,k_eff)
-
-        # force local block inclusion (paper Sec 3.2, Local Block)
-        local_blk = jnp.arange(S) // Bk  # (S,)
-        local_bc = jnp.broadcast_to(local_blk, (B, NG, S))  # (B,NG,S)
-        is_in = jnp.any(top_idx == local_bc[..., None], axis=-1)  # (B,NG,S) bool
-        is_last = (jnp.arange(k_eff) == k_eff - 1).reshape(1, 1, 1, -1)  # (1,1,1,k)
-        replace_pos = jnp.logical_and(jnp.logical_not(is_in)[..., None], is_last)  # (B,NG,S,k)
-        top_idx = jnp.where(replace_pos, local_bc[..., None], top_idx)
-
-        # ---- Build selected mask: (B,NG,S,S) ----
-        block_id = jnp.arange(S) // Bk  # (S,) token -> block
-        selected_mask = jnp.zeros((B, NG, S, S), dtype=bool)
-        block_id_b = block_id.reshape(1, 1, 1, -1)  # (1,1,1,S)
-        for ki in range(k_eff):
-            blk = top_idx[..., ki]  # (B,NG,S)
-            mask_k = (blk[..., None] == block_id_b)  # (B,NG,S,S)
-            selected_mask = jnp.logical_or(selected_mask, mask_k)
-        causal = jnp.tril(jnp.ones((S, S), dtype=bool))
-        selected_mask = jnp.logical_and(selected_mask, causal[None, None, :, :])
-        if attention_mask is not None:
-            key_valid_exp = (attention_mask != 0)[:, None, None, :]  # (B,1,1,S)
-            selected_mask = jnp.logical_and(selected_mask, key_valid_exp)
-        if token_mask is not None:
-            key_active_exp = (token_mask != 0)[:, None, None, :]  # (B,1,1,S)
-            selected_mask = jnp.logical_and(selected_mask, key_active_exp)
-
-        # ---- Main branch sparse attention ----
-        k_rep = jnp.repeat(k_main, G, axis=2)  # (B,S,NH,D)
-        v_rep = jnp.repeat(v_main, G, axis=2)  # (B,S,NH,D)
-        scores = jnp.einsum("bshd,bthd->bhst", q_main, k_rep)  # (B,NH,S,S)
-        allowed_per_head = jnp.repeat(selected_mask, G, axis=1)  # (B,NH,S,S)
-        scores_masked = jnp.where(allowed_per_head, scores, -1e30)
-        scores_shifted = scores_masked - jnp.max(scores_masked, axis=-1, keepdims=True)
-        probs = jax.nn.softmax(scores_shifted, axis=-1)  # (B,NH,S,S)
-        out = jnp.einsum("bhst,bthd->bshd", probs, v_rep)  # (B,S,NH,D)
-        out = out.reshape(B, S, NH * D)
-        out_proj = lin(out, p["o_w"])
-
-        # ---- KL alignment loss (paper Eq. 10) ----
-        aux = jnp.asarray(0.0, dtype=out_proj.dtype)
-        if training:
-            S_idx_kl = jnp.where(selected_mask, S_idx, -1e30)  # (B,NG,S,S)
-            max_idx_kl = jnp.max(S_idx_kl, axis=-1, keepdims=True)  # (B,NG,S,1)
-            exp_idx = jnp.where(selected_mask, jnp.exp(S_idx_kl - max_idx_kl), 0.0)
-            sum_idx = jnp.sum(exp_idx, axis=-1, keepdims=True)  # (B,NG,S,1)
-            P_idx = exp_idx / (sum_idx + 1e-9)  # (B,NG,S,S)
-            scores_grouped = scores.reshape(B, NG, G, S, S)
-            sel_exp = selected_mask[:, :, None, :, :]  # (B,NG,1,S,S)
-            scores_kl = jnp.where(sel_exp, scores_grouped, -1e30)
-            max_teacher = jnp.max(scores_kl, axis=-1, keepdims=True)  # (B,NG,G,S,1)
-            exp_teacher = jnp.where(sel_exp, jnp.exp(scores_kl - max_teacher), 0.0)
-            sum_teacher = jnp.sum(exp_teacher, axis=-1, keepdims=True)
-            P_main = exp_teacher / (sum_teacher + 1e-9)  # (B,NG,G,S,S)
-            P_teacher = jnp.mean(P_main, axis=2)  # (B,NG,S,S) average over G query heads
-            P_teacher = jax.lax.stop_gradient(P_teacher)
-            has_valid = jnp.any(selected_mask, axis=-1)  # (B,NG,S) at least one token
-            # L3 fix: distinguish padding (attention_mask) vs recursion freeze (token_mask)
-            # A query is valid only if its own attention_mask==1 AND token_mask==1 (if provided)
-            if attention_mask is not None:
-                q_valid = (attention_mask != 0)  # (B,S)
-                q_valid_bc = jnp.broadcast_to(q_valid[:, None, :], (B, NG, S))
-                has_valid = jnp.logical_and(has_valid, q_valid_bc)
-            if token_mask is not None:
-                q_active = (token_mask != 0)  # (B,S) recursion active
-                q_active_bc = jnp.broadcast_to(q_active[:, None, :], (B, NG, S))
-                has_valid = jnp.logical_and(has_valid, q_active_bc)
-            kl_per = jnp.sum(P_teacher * (jnp.log(P_teacher + 1e-9) - jnp.log(P_idx + 1e-9)), axis=-1)  # (B,NG,S)
-            kl_per = jnp.where(has_valid, kl_per, 0.0)
-            denom = jnp.maximum(jnp.sum(has_valid), 1)
-            kl_loss = jnp.sum(kl_per) / denom
-            aux = cfg.msa_kl_coef * kl_loss
-            aux = jnp.where(jnp.isfinite(aux), aux, 0.0)
-        return out_proj, aux
-
-    # ---- Large S: chunked / block-sparse path (never materialize full (S,S)) ----
+    Bk = int(cfg.msa_block_size)
+    Nw = Bk // C
     Nb = (S + Bk - 1) // Bk
-    k_eff = k_req if k_req <= Nb else Nb
-    if k_eff < 1:
-        k_eff = 1
-    # Compute M = block-max of index scores without full S_idx.
-    # M shape (B,NG,S,Nb) via lax.scan over key blocks (traced ONCE, no unroll).
-    # Keys are statically padded to Nb*Bk so every block has uniform shape.
-    q_idx_t = jnp.transpose(q_idx, (0, 2, 1, 3))  # (B,NG,S,d_idx)
-    key_pad = Nb * Bk - S
-    if key_pad > 0:
-        _zp = jnp.zeros((B, key_pad, d_idx), dtype=k_idx.dtype)
-        k_idx_p = jnp.concatenate([k_idx, _zp], axis=1)  # (B,Nb*Bk,d_idx)
+    Ng = Nb * Nw
+    k_eff = max(1, min(int(cfg.msa_topk), Nb))
+    scale = D ** -0.5
+    idx_scale = DI ** -0.5
+    cd = _compute_dtype(cfg)
+    eps = cfg.rms_norm_eps
+    rope_theta = getattr(cfg, "msa_rope_theta", 10000.0)
+
+    xn = rmsnorm(x, p["norm_w"], eps)
+    xn = xn.astype(cd) if xn.dtype != cd else xn
+
+    # ---- Main branch: shared-KV MQA ----
+    c = lin(xn, _cast(p["kv_w"], cd)).reshape(B, S, NG, D)
+    q = lin(xn, _cast(p["q_w"], cd)).reshape(B, S, NH, D)
+    if DR > 0:
+        cos, sin = _build_rope_cos_sin(S, D, DR, rope_theta, dtype=xn.dtype)
+        q = _apply_rope(q, cos, sin)
+        k = _apply_rope(c, cos, sin)     # key = the full rotated+NoPE vector
+        v = c[..., DR:]                  # rotary-free value (d_v = d_h - d_R)
     else:
-        k_idx_p = k_idx
-    if attention_mask is not None:
-        key_valid = (attention_mask != 0)  # (B,S)
-        if key_pad > 0:
-            key_valid = jnp.concatenate(
-                [key_valid, jnp.zeros((B, key_pad), dtype=bool)], axis=1)
+        cos = sin = None
+        k, v = c, c
+    q = q * scale
+
+    # ---- Index branch (detached input; optional cross-layer lookahead) ----
+    m_la = int(getattr(cfg, "msa2_lookahead", 2) or 0)
+    la_src = lookahead_x if (m_la > 0 and lookahead_x is not None) else x
+    x_idx = rmsnorm(jax.lax.stop_gradient(la_src), p["norm_w"], eps)
+    x_idx = x_idx.astype(cd) if x_idx.dtype != cd else x_idx
+    q_idx = lin(x_idx, _cast(p["q_idx_w"], cd)).reshape(B, S, HI, DI)
+    q_idx = _rmsnorm_last(q_idx, p["q_idx_norm_w"], eps)
+    k_idx = _rmsnorm_last(lin(x_idx, _cast(p["k_idx_w"], cd)), p["k_idx_norm_w"], eps)
+    if DR > 0:
+        q_idx = _apply_rope(q_idx, cos, sin)
+        k_idx = _apply_rope(k_idx[:, :, None, :], cos, sin)[:, :, 0, :]
+
+    # ---- Validity (padding + recursion freeze) ----
+    if attention_mask is None:
+        k_valid = jnp.ones((B, S), dtype=bool)
     else:
-        key_valid = None
+        k_valid = (attention_mask != 0)
     if token_mask is not None:
-        key_active = (token_mask != 0)  # (B,S)
-        if key_pad > 0:
-            key_active = jnp.concatenate(
-                [key_active, jnp.zeros((B, key_pad), dtype=bool)], axis=1)
+        k_valid = k_valid & (token_mask != 0)
+    q_valid = k_valid if attention_mask is None else (attention_mask != 0)
+    q_active = jnp.ones((B, S), dtype=bool) if token_mask is None else (token_mask != 0)
+
+    # ---- Softmax Pool: compress C index keys into one ----
+    pad = Nb * Bk - S
+    if pad > 0:
+        k_idx_p = jnp.concatenate(
+            [k_idx, jnp.zeros((B, pad, DI), dtype=k_idx.dtype)], axis=1)
+        kv_p = jnp.concatenate([k_valid, jnp.zeros((B, pad), dtype=bool)], axis=1)
     else:
-        key_active = None
-    # (Nb,B,Bk,d_idx): scan over leading axis, no dynamic slicing
-    k_blocks = k_idx_p.reshape(B, Nb, Bk, d_idx).transpose(1, 0, 2, 3)
-    q_pos_all = jnp.arange(S)[:, None]  # (S,1)
-    _ar_bk = jnp.arange(Bk)[None, :]  # (1,Bk)
+        k_idx_p, kv_p = k_idx, k_valid
+    k_win = k_idx_p.reshape(B, Ng, C, DI)              # (B,Ng,C,d_I)
+    v_win = kv_p.reshape(B, Ng, C)                     # (B,Ng,C)
+    probe = _cast(p["probe"], cd)
+    w_logits = jnp.einsum("gd,bncd->bnc", probe, k_win) * idx_scale
+    w_logits = jnp.where(v_win, w_logits, -1e30)
+    w_wts = jax.nn.softmax(w_logits, axis=-1) * v_win  # zeros for empty windows
+    kbar = jnp.einsum("bnc,bncd->bnd", w_wts, k_win)   # (B,Ng,d_I) compressed keys
+    win_valid = jnp.any(v_win, axis=-1)                # (B,Ng)
 
-    # NOTE: causal/valid masking needs the block index; scan over b instead
-    def _block_step(_, b):
-        k_block = k_blocks[b]  # (B,Bk,d_idx), dynamic index (no unroll)
-        scores_block = jnp.einsum("bgid,bjd->bgij", q_idx_t, k_block) * idx_scale
-        # causal: j_global = b*Bk + j_local <= i
-        k_pos = (b * Bk + _ar_bk)  # (1,Bk) traced
-        # padded tail keys (j_global >= S) are never valid: force -inf
-        in_range = (b * Bk + _ar_bk) < S  # (1,Bk)
-        causal_block = jnp.logical_and((k_pos <= q_pos_all), in_range)  # (S,Bk)
-        scores_block = jnp.where(causal_block[None, None, :, :], scores_block, -1e30)
-        if key_valid is not None:
-            vb = key_valid.reshape(B, Nb, Bk)[:, b, :]  # (B,Bk) dynamic
-            scores_block = jnp.where(vb[:, None, None, :], scores_block, -1e30)
-        if key_active is not None:
-            ab = key_active.reshape(B, Nb, Bk)[:, b, :]  # (B,Bk) dynamic
-            scores_block = jnp.where(ab[:, None, None, :], scores_block, -1e30)
-        return None, jnp.max(scores_block, axis=-1)  # (B,NG,S)
+    # ---- Exp-free block scoring: max over heads and pooled keys ----
+    # (B,H_I,S,Ng) would be huge at long S: scan over key blocks instead.
+    kbar_blk = kbar.reshape(B, Nb, Nw, DI).transpose(1, 0, 2, 3)     # (Nb,B,Nw,d_I)
+    wv_blk = win_valid.reshape(B, Nb, Nw).transpose(1, 0, 2)          # (Nb,B,Nw)
+    q_idx_t = jnp.transpose(q_idx, (0, 2, 1, 3))                      # (B,H_I,S,d_I)
+    q_pos_all = jnp.arange(S)
+    ar_nw = jnp.arange(Nw)
 
-    _, M_blocks = jax.lax.scan(_block_step, None, jnp.arange(Nb))
-    M = M_blocks.transpose(1, 2, 3, 0)  # (Nb,B,NG,S) -> (B,NG,S,Nb)
+    def _blk_step(b, elems):
+        kb, vb = elems
+        sc = jnp.einsum("bhid,bjd->bhij", q_idx_t, kb) * idx_scale  # (B,H_I,S,Nw)
+        # a pooled window is visible once its first token is visible
+        starts = (b * Nw + ar_nw) * C                                # (Nw,)
+        ok = (starts[None, :] <= q_pos_all[:, None]) & (starts < S)[None, :]
+        sc = jnp.where(ok[None, None, :, :] & vb[:, None, None, :], sc, -1e30)
+        return None, jnp.max(sc, axis=(1, 3))                         # (B,S)
 
-    _, top_idx = jax.lax.top_k(M, k_eff)  # (B,NG,S,k_eff)
-    # force local block
-    local_blk = jnp.arange(S) // Bk  # (S,)
-    local_bc = jnp.broadcast_to(local_blk, (B, NG, S))  # (B,NG,S)
-    is_in = jnp.any(top_idx == local_bc[..., None], axis=-1)
-    is_last = (jnp.arange(k_eff) == k_eff - 1).reshape(1, 1, 1, -1)
-    replace_pos = jnp.logical_and(jnp.logical_not(is_in)[..., None], is_last)
-    top_idx = jnp.where(replace_pos, local_bc[..., None], top_idx)
+    _, m_blocks = jax.lax.scan(_blk_step, None, (kbar_blk, wv_blk))
+    M = m_blocks.transpose(1, 2, 0)                                   # (B,S,Nb)
 
-    # Main branch: query-chunked sparse attention via lax.scan (traced ONCE).
-    # S=16384/CQ=512 -> 32 scan steps instead of 128 unrolled chunk bodies.
-    k_rep = jnp.repeat(k_main, G, axis=2)  # (B,S,NH,D)
-    v_rep = jnp.repeat(v_main, G, axis=2)  # (B,S,NH,D)
-    # CQ: largest divisor of S from candidates (static choice at trace time).
-    # 512 -> per-chunk scores (B,NH,512,S) ~= 0.5GB transient (was 1GB at 1024).
-    _CQ_CANDS = (512, 256, 128)
-    CQ = next((c for c in _CQ_CANDS if S % c == 0), S)
+    _, top_idx = jax.lax.top_k(M, k_eff)                              # (B,S,k)
+    # always keep the local block (paper Sec. 3.3: 16-token blocks, forced local)
+    local_blk = jnp.arange(S) // Bk
+    is_in = jnp.any(top_idx == local_blk[..., None], axis=-1)
+    is_last = (jnp.arange(k_eff) == k_eff - 1).reshape(1, 1, -1)
+    top_idx = jnp.where((~is_in)[..., None] & is_last, local_blk[..., None], top_idx)
+
+    # ---- Main branch: exact sparse attention over the selected blocks ----
+    # Query-chunked via lax.scan (traced once) + remat, so long context never
+    # materialises the full (B,H_q,S,S) score tensor.
+    if S <= 512:
+        CQ = S
+    else:
+        CQ = next((c for c in (512, 256, 128, 64) if S % c == 0), S)
+        if training and S > 8192:
+            CQ = min(CQ, 128)   # KL teacher/pooled student fit in HBM
     nC = S // CQ
-    C = CQ
-    # Pre-chunk queries/index/masks to (nC, B, C, ...): scan over leading axis
-    qC = q_main.reshape(B, nC, C, NH, D).transpose(1, 0, 2, 3, 4)  # (nC,B,C,NH,D)
-    topC = top_idx.reshape(B, NG, nC, C, k_eff).transpose(2, 0, 1, 3, 4)  # (nC,B,NG,C,k)
-    qidxC = q_idx.reshape(B, S, NG, d_idx).reshape(
-        B, nC, C, NG, d_idx).transpose(1, 0, 2, 3, 4)  # (nC,B,C,NG,d_idx)
-    if attention_mask is not None:
-        qattC = (attention_mask != 0).reshape(B, nC, C).transpose(1, 0, 2)  # (nC,B,C)
-    else:
-        qattC = None
-    if token_mask is not None:
-        qtokC = (token_mask != 0).reshape(B, nC, C).transpose(1, 0, 2)  # (nC,B,C)
-    else:
-        qtokC = None
-    # Precompute block_id for mask building
-    block_id = jnp.arange(S) // Bk  # (S,)
-    block_id_b = block_id.reshape(1, 1, 1, -1)  # (1,1,1,S)
-    k_pos_all = jnp.arange(S)[None, :]  # (1,S)
-    _ar_C = jnp.arange(C)  # (C,)
-    if attention_mask is not None:
-        key_valid_exp = (attention_mask != 0)[:, None, None, :]  # (B,1,1,S)
-    if token_mask is not None:
-        key_active_exp = (token_mask != 0)[:, None, None, :]  # (B,1,1,S)
+    qC = q.reshape(B, nC, CQ, NH, D).transpose(1, 0, 2, 3, 4)         # (nC,B,CQ,H_q,d_h)
+    topC = top_idx.reshape(B, nC, CQ, k_eff).transpose(1, 0, 2, 3)    # (nC,B,CQ,k)
+    qidxC = q_idx.reshape(B, nC, CQ, HI, DI).transpose(1, 0, 2, 3, 4)  # (nC,B,CQ,H_I,d_I)
+    qvC = q_valid.reshape(B, nC, CQ).transpose(1, 0, 2)               # (nC,B,CQ)
+    qaC = q_active.reshape(B, nC, CQ).transpose(1, 0, 2)              # (nC,B,CQ)
+    block_id = jnp.arange(S) // Bk                                    # token -> block
+    block_id_w = jnp.arange(Ng) // Nw                                 # window -> block
+    k_pos_all = jnp.arange(S)[None, :]                                # (1,S)
+    ar_c = jnp.arange(CQ)
+    akl_window = bool(getattr(cfg, "msa2_kl_window", True)) and C > 1
+    gg = NH // HI
 
-    # Per-chunk compute (plain function). Called under jax.remat from the scan
-    # step below so AD saves only (inputs, out/kl/valid) per step and RECOMPUTES
-    # the ~1GB scores/teacher intermediates on backward. Without remat, scan's
-    # linearize stacks every body intermediate across all chunks (17GB scores +
-    # 8GB masks x several live copies -> 720GB HBM blowup at 16k).
-    def _msa_chunk_compute(c, q_chunk, top_idx_chunk, q_idx_c, q_valid_c,
-                           q_active_c):
-        # q_chunk (B,C,NH,D); top_idx_chunk (B,NG,C,k_eff); q_idx_c (B,C,NG,d_idx)
-        scores_chunk = jnp.einsum("bqhd,bthd->bhqt", q_chunk, k_rep)  # (B,NH,C,S)
-        # selected mask for chunk: (B,NG,C,S); ki loop (<=16) unrolled once in body
-        sel_mask_chunk = jnp.zeros((B, NG, C, S), dtype=bool)
-        for ki in range(k_eff):
-            blk = top_idx_chunk[..., ki]  # (B,NG,C)
-            mask_k = (blk[..., None] == block_id_b)  # (B,NG,C,S)
-            sel_mask_chunk = jnp.logical_or(sel_mask_chunk, mask_k)
-        # causal for chunk: query pos = c*C + cq_idx (c traced, arithmetic OK)
-        q_pos_chunk = (c * C + _ar_C)[:, None]  # (C,1)
-        causal_chunk = (k_pos_all <= q_pos_chunk)  # (C,S)
-        sel_mask_chunk = jnp.logical_and(sel_mask_chunk, causal_chunk[None, None, :, :])
-        if attention_mask is not None:
-            sel_mask_chunk = jnp.logical_and(sel_mask_chunk, key_valid_exp)
-        if token_mask is not None:
-            sel_mask_chunk = jnp.logical_and(sel_mask_chunk, key_active_exp)
-        # attention over selected blocks only
-        allowed_chunk = jnp.repeat(sel_mask_chunk, G, axis=1)  # (B,NH,C,S)
-        scores_masked = jnp.where(allowed_chunk, scores_chunk, -1e30)
-        scores_shifted = scores_masked - jnp.max(scores_masked, axis=-1, keepdims=True)
-        probs_chunk = jax.nn.softmax(scores_shifted, axis=-1)  # (B,NH,C,S)
-        out_chunk = jnp.einsum("bhqt,bthd->bqhd", probs_chunk, v_rep)  # (B,C,NH,D)
+    def _chunk(c, q_c, top_c, qidx_c, qv_c, qa_c):
+        # -- selection -> token mask (single gather, independent of k) --
+        sel0 = jnp.any(jnp.arange(Nb)[None, None, None, :] == top_c[..., None], axis=-1)  # (B,CQ,Nb)
+        sel_tok = jnp.take(sel0, block_id, axis=-1)                          # (B,CQ,S)
+        qpos = c * CQ + ar_c                                                 # (CQ,)
+        allowed = (sel_tok[:, None, :, :]                                     # (B,1,CQ,S)
+                   & (k_pos_all <= qpos[:, None])[None, None, :, :]
+                   & k_valid[:, None, None, :])
+        allow_h = jnp.broadcast_to(allowed, (B, NH, CQ, S))
 
+        # -- main attention --
+        q_r = q_c.reshape(B, CQ, NG, G, D)
+        sc = jnp.einsum("bqngd,bsnd->bngqs", q_r, k)                          # (B,NG,G,CQ,S)
+        sc = sc.reshape(B, NH, CQ, S)
+        scm = jnp.where(allow_h, sc, -1e30)
+        scm = scm - jnp.max(scm, axis=-1, keepdims=True)
+        probs = jax.nn.softmax(scm, axis=-1) * allow_h                        # (B,NH,CQ,S)
+        probs_r = probs.reshape(B, NG, G, CQ, S)
+        out_c = jnp.einsum("bngqs,bsnd->bqngd", probs_r, v)                   # (B,CQ,NG,G,d_v)
+        out_c = out_c.reshape(B, CQ, NH * DV)
+
+        # -- index distillation (training only) --
         kl_c = jnp.asarray(0.0, dtype=x.dtype)
         valid_c = jnp.asarray(0, dtype=jnp.int32)
         if training:
-            q_idx_chunk_t = jnp.transpose(q_idx_c, (0, 2, 1, 3))  # (B,NG,C,d_idx)
-            S_idx_chunk = jnp.einsum("bgid,bjd->bgij", q_idx_chunk_t, k_idx) * idx_scale
-            S_idx_kl = jnp.where(sel_mask_chunk, S_idx_chunk, -1e30)  # (B,NG,C,S)
-            max_idx_kl = jnp.max(S_idx_kl, axis=-1, keepdims=True)  # (B,NG,C,1)
-            exp_idx = jnp.where(sel_mask_chunk, jnp.exp(S_idx_kl - max_idx_kl), 0.0)
-            sum_idx = jnp.sum(exp_idx, axis=-1, keepdims=True)  # (B,NG,C,1)
-            P_idx = exp_idx / (sum_idx + 1e-9)  # (B,NG,C,S)
+            local_blk_q = qpos // Bk                                         # (CQ,)
+            local_win = (block_id_w[None, :] == local_blk_q[:, None])        # (CQ,Ng)
+            local_tok = (block_id[None, :] == local_blk_q[:, None])          # (CQ,S)
+            win_sel = jnp.take(sel0, block_id_w, axis=-1)                    # (B,CQ,Ng)
+            win_start_ok = ((jnp.arange(Ng) * C)[None, :] <= qpos[:, None])  # (CQ,Ng)
+            stu_ok = (win_sel
+                      & win_start_ok[None, :, :]
+                      & win_valid[:, None, :]
+                      & (~local_win)[None, :, :]
+                      & qv_c[:, :, None] & qa_c[:, :, None])                 # (B,CQ,Ng)
+            s_bar = jnp.einsum("bqid,bgd->biqg", qidx_c, kbar) * idx_scale   # (B,H_I,CQ,Ng)
+            s_bar = jnp.where(stu_ok[:, None, :, :], s_bar, -1e30)
+            l_h = jax.scipy.special.logsumexp(s_bar, axis=-1)                # (B,H_I,CQ)
+            # shared normalizer across index heads (Eq. 12)
+            l_bar = jax.scipy.special.logsumexp(l_h, axis=1, keepdims=True) - jnp.log(HI)
+            log_pt = s_bar - l_bar[:, :, :, None]                            # (B,H_I,CQ,Ng)
+            # teacher: group-averaged main attention, pooled after softmax,
+            # local block excluded (Eq. 9 / 18)
+            akl = allow_h & (~local_tok)[None, None, :, :]
+            sc_t = jnp.where(akl, sc, -1e30)
+            sc_t = sc_t - jnp.max(sc_t, axis=-1, keepdims=True)
+            e_t = jnp.where(akl, jnp.exp(sc_t), 0.0)
+            p_tok = e_t / (jnp.sum(e_t, axis=-1, keepdims=True) + 1e-9)      # (B,NH,CQ,S)
+            p_grp = p_tok.reshape(B, HI, gg, CQ, S).mean(axis=2)             # (B,H_I,CQ,S)
+            if pad > 0:
+                p_grp = jnp.pad(p_grp, ((0, 0), (0, 0), (0, 0), (0, pad)))
+            p_win = p_grp.reshape(B, HI, CQ, Ng, C).sum(axis=-1)             # (B,H_I,CQ,Ng)
+            p_win = jax.lax.stop_gradient(p_win)
+            kl_g = p_win * (jnp.log(p_win + 1e-9) - log_pt)
+            kl_g = jnp.where(stu_ok[:, None, :, :], kl_g, 0.0)
+            has = jnp.any(stu_ok, axis=-1) & qv_c & qa_c                     # (B,CQ)
+            kl_g = jnp.where(has[:, None, :, None], kl_g, 0.0)
+            kl_c = jnp.sum(kl_g) / HI
+            valid_c = jnp.sum(has.astype(jnp.int32))
+        return out_c, kl_c, valid_c
 
-            scores_grouped = scores_chunk.reshape(B, NG, G, C, S)
-            sel_exp = sel_mask_chunk[:, :, None, :, :]  # (B,NG,1,C,S)
-            scores_kl = jnp.where(sel_exp, scores_grouped, -1e30)
-            max_teacher = jnp.max(scores_kl, axis=-1, keepdims=True)  # (B,NG,G,C,1)
-            exp_teacher = jnp.where(sel_exp, jnp.exp(scores_kl - max_teacher), 0.0)
-            sum_teacher = jnp.sum(exp_teacher, axis=-1, keepdims=True)
-            P_main = exp_teacher / (sum_teacher + 1e-9)  # (B,NG,G,C,S)
-            P_teacher = jnp.mean(P_main, axis=2)  # (B,NG,C,S)
-            P_teacher = jax.lax.stop_gradient(P_teacher)
-            has_valid = jnp.any(sel_mask_chunk, axis=-1)  # (B,NG,C)
-            if attention_mask is not None:
-                q_valid_bc = jnp.broadcast_to(q_valid_c[:, None, :], (B, NG, C))
-                has_valid = jnp.logical_and(has_valid, q_valid_bc)
-            if token_mask is not None:
-                q_active_bc = jnp.broadcast_to(q_active_c[:, None, :], (B, NG, C))
-                has_valid = jnp.logical_and(has_valid, q_active_bc)
-            kl_per = jnp.sum(P_teacher * (jnp.log(P_teacher + 1e-9) - jnp.log(P_idx + 1e-9)), axis=-1)
-            kl_per = jnp.where(has_valid, kl_per, 0.0)
-            kl_c = jnp.sum(kl_per)
-            valid_c = jnp.sum(has_valid.astype(jnp.int32))
-        return out_chunk, kl_c, valid_c
+    _chunk_ckpt = jax.remat(_chunk)
 
-    _msa_chunk_compute_ckpt = jax.remat(_msa_chunk_compute)
+    def _chunk_step(_, elems):
+        c, q_c, top_c, qidx_c, qv_c, qa_c = elems
+        return None, _chunk_ckpt(c, q_c, top_c, qidx_c, qv_c, qa_c)
 
-    def _msa_chunk_step(_, elems):
-        c, q_chunk, top_idx_chunk, q_idx_c, q_valid_c, q_active_c = elems
-        return None, _msa_chunk_compute_ckpt(
-            c, q_chunk, top_idx_chunk, q_idx_c, q_valid_c, q_active_c)
-
-    _c_idx = jnp.arange(nC)
-    # masks absent -> dummy closed-over constants (body branches on static training/None)
-    _qv = qattC if qattC is not None else jnp.ones((nC, B, C), dtype=bool)
-    _qt = qtokC if qtokC is not None else jnp.ones((nC, B, C), dtype=bool)
     _, (out_stack, kl_stack, valid_stack) = jax.lax.scan(
-        _msa_chunk_step, None, (_c_idx, qC, topC, qidxC, _qv, _qt))
-    # out_stack (nC,B,C,NH,D) -> (B,S,NH,D); kl/valid reduced over chunks
-    out_concat = out_stack.transpose(1, 0, 2, 3, 4).reshape(B, S, NH, D)
-    out_concat = out_concat.reshape(B, S, NH * D)
-    out_proj = lin(out_concat, p["o_w"])
+        _chunk_step, None, (jnp.arange(nC), qC, topC, qidxC, qvC, qaC))
+    out = out_stack.transpose(1, 0, 2, 3, 4).reshape(B, S, NH * DV)
+    out_proj = lin(out, _cast(p["o_w"], cd))
+
     aux = jnp.asarray(0.0, dtype=out_proj.dtype)
     if training:
-        kl_sum = jnp.sum(kl_stack)
-        valid_sum = jnp.sum(valid_stack)
-        denom = jnp.maximum(valid_sum, 1)
-        kl_loss = kl_sum / denom
+        kl_loss = jnp.sum(kl_stack) / jnp.maximum(jnp.sum(valid_stack), 1)
         aux = cfg.msa_kl_coef * kl_loss
         aux = jnp.where(jnp.isfinite(aux), aux, 0.0)
-    return out_proj, aux
+    return out_proj.astype(x.dtype), aux
 
 
-def mla_forward(cfg, p, x, attention_mask=None, token_mask=None):
-    """Legacy alias — delegates to MSA (MLA was replaced by MiniMax Sparse Attention)."""
-    out, _ = msa_forward(cfg, p, x, attention_mask=attention_mask,
-                         token_mask=token_mask, training=False)
+# --- aliases: MSA v1 / MLA were replaced by MSA2 (kept for old checkpoints) ---
+def init_msa(cfg, key):  # pragma: no cover
+    return init_msa2(cfg, key)
+
+
+def init_mla(cfg, key):  # pragma: no cover
+    return init_msa2(cfg, key)
+
+
+def msa_forward(cfg, p, x, attention_mask=None, token_mask=None, training=False,
+                lookahead_x=None):  # pragma: no cover
+    return msa2_forward(cfg, p, x, attention_mask=attention_mask,
+                        token_mask=token_mask, training=training,
+                        lookahead_x=lookahead_x)
+
+
+def mla_forward(cfg, p, x, attention_mask=None, token_mask=None):  # pragma: no cover
+    out, _ = msa2_forward(cfg, p, x, attention_mask=attention_mask,
+                          token_mask=token_mask, training=False)
     return out
 
 
@@ -970,25 +899,47 @@ def router_forward(cfg, p, x, training=False):
 
 # ------------------------------------------------------------------- model
 
-def mor_layer(cfg, p, x, layer_type, token_mask=None, attention_mask=None, training=False):
+def mor_layer(cfg, p, x, layer_type, token_mask=None, attention_mask=None, training=False,
+              lookahead_x=None):
     orig = x
     residual = x
     x = rmsnorm(x, p["input_norm"], cfg.rms_norm_eps)
     attn_aux = 0.0
     if layer_type == "kda":
         attn = kda_forward(cfg, p["attn"], x, token_mask=token_mask)
-    else:  # "msa" (and legacy "mla" normalized to "msa" in config)
-        attn, attn_aux = msa_forward(cfg, p["attn"], x, attention_mask=attention_mask,
-                                     token_mask=token_mask, training=training)
+    else:  # "msa": MSA2 (MiniMax Sparse Attention 2)
+        attn, attn_aux = msa2_forward(cfg, p["attn"], x, attention_mask=attention_mask,
+                                      token_mask=token_mask, training=training,
+                                      lookahead_x=lookahead_x)
     x = residual + attn
     residual = x
+    pre_moe = x                       # lookahead tap: post-attention, pre-MoE residual
     x = rmsnorm(x, p["post_norm"], cfg.rms_norm_eps)
     moe_out, moe_aux = moe_forward(cfg, p["moe"], x, training)
     x = residual + moe_out
     if token_mask is not None:
         m = token_mask[..., None].astype(x.dtype)
         x = m * x + (1.0 - m) * orig
-    return x, moe_aux + attn_aux
+        pre_moe = m * pre_moe + (1.0 - m) * orig
+    return x, moe_aux + attn_aux, pre_moe
+
+
+def _la_get(buf, idx, m):
+    """Lookahead source for layer `idx`: pre-MoE residual of layer idx-m (or None)."""
+    if m <= 0 or idx < m:
+        return None
+    tgt = idx - m
+    for j, tap in reversed(buf):
+        if j == tgt:
+            return tap
+    return None
+
+
+def _la_push(buf, idx, tap):
+    """Record a layer's pre-MoE residual; keep only the two most recent."""
+    buf.append((idx, tap))
+    while len(buf) > 2:
+        buf.pop(0)
 
 
 def _is_flat_48(cfg):
@@ -998,6 +949,12 @@ def _is_flat_48(cfg):
 def _is_mor_middle_48(cfg):
     """48 layers with MoR depth 4 in the middle (22 flat prefix + 4 shared MoR x4 + 22 flat suffix)."""
     return len(cfg.layer_types) == 48 and cfg.max_recursion_depth == 4
+
+
+def _first_layer_type(cfg):
+    """The pre-block 'first' layer follows the block pattern: blocks starting
+    with msa get an MSA2 first layer; KDA-first (legacy) blocks keep KDA."""
+    return "msa" if cfg.layer_types and cfg.layer_types[0] == "msa" else "kda"
 
 
 def init_model(cfg, key):
@@ -1014,10 +971,8 @@ def init_model(cfg, key):
         akey, mkey = jax.random.split(keys[i])
         if lt == "kda":
             attn = init_kda(cfg, akey)
-        elif lt == "msa":
-            attn = init_msa(cfg, akey)
-        else:  # legacy mla
-            attn = init_msa(cfg, akey)
+        else:  # "msa" -> MSA2 (legacy "mla" is normalized to "msa" in config)
+            attn = init_msa2(cfg, akey)
         block.append({
             "attn": attn,
             "moe": init_moe(cfg, mkey),
@@ -1033,7 +988,8 @@ def init_model(cfg, key):
         "embed_tokens": init_linear(keys[-3], cfg.vocab_size, H, std, pd),
         "embed_norm": jnp.ones((H,), dtype=pd),
         "first": {
-            "attn": init_kda(cfg, f_akey),
+            "attn": (init_msa2(cfg, f_akey) if _first_layer_type(cfg) == "msa"
+                     else init_kda(cfg, f_akey)),
             "moe": init_moe(cfg, f_mkey),
             "input_norm": jnp.ones((H,), dtype=pd),
             "post_norm": jnp.ones((H,), dtype=pd),
@@ -1056,7 +1012,8 @@ def _forward_flat_48(cfg, params, h, input_ids, attention_mask, training):
     """Flat 48-layer forward (no MoR): iterate block 0..47 sequentially.
 
     Engram injection is per-layer if cfg.engram_layers is set (e.g. [1] for layer 2),
-    otherwise global after embedding (legacy). Returns (h, aux_flat).
+    otherwise global after embedding (legacy). MSA2 indexers use the layer-lookahead
+    tap (pre-MoE residual of layer i-m). Returns (h, aux_flat).
     """
     aux = jnp.asarray(0.0, dtype=h.dtype)
     # global engram if no per-layer list
@@ -1064,11 +1021,15 @@ def _forward_flat_48(cfg, params, h, input_ids, attention_mask, training):
     if use_global:
         h = h + engram_forward(cfg, params["engram"], h, input_ids)
     per_layer = cfg.engram_layers is not None and cfg.engram_enabled and "engram" in params
+    m_la = int(getattr(cfg, "msa2_lookahead", 2) or 0)
+    la_buf = []
     for i, lt in enumerate(cfg.layer_types):
         if per_layer and i in cfg.engram_layers:
             h = h + engram_forward(cfg, params["engram"], h, input_ids)
-        h, a = mor_layer(cfg, params["block"][i], h, lt, training=training,
-                         attention_mask=attention_mask)
+        h, a, pre_moe = mor_layer(cfg, params["block"][i], h, lt, training=training,
+                                  attention_mask=attention_mask,
+                                  lookahead_x=_la_get(la_buf, i, m_la))
+        _la_push(la_buf, i, pre_moe)
         aux = aux + a
     return h, aux
 
@@ -1093,13 +1054,18 @@ def _forward_mor_middle_48(cfg, params, h, input_ids, attention_mask, training):
     aux_prefix = jnp.asarray(0.0, dtype=h.dtype)
     per_layer = cfg.engram_layers is not None and cfg.engram_enabled and "engram" in params
     use_global = cfg.engram_enabled and "engram" in params and cfg.engram_layers is None
+    m_la = int(getattr(cfg, "msa2_lookahead", 2) or 0)
+    la_buf = []
     if use_global:
         h = h + engram_forward(cfg, params["engram"], h, input_ids)
     for i in range(mor_start):
         if per_layer and i in cfg.engram_layers:
             h = h + engram_forward(cfg, params["engram"], h, input_ids)
         lt = cfg.layer_types[i]
-        h, a = mor_layer(cfg, block[i], h, lt, training=training, attention_mask=attention_mask)
+        h, a, pre_moe = mor_layer(cfg, block[i], h, lt, training=training,
+                                  attention_mask=attention_mask,
+                                  lookahead_x=_la_get(la_buf, i, m_la))
+        _la_push(la_buf, i, pre_moe)
         aux_prefix = aux_prefix + a
 
     # middle MoR: router decides per-token depth 1..4 over the 4-layer block
@@ -1150,8 +1116,10 @@ def _forward_mor_middle_48(cfg, params, h, input_ids, attention_mask, training):
                 # engram sees current hidden and original input_ids (hash-based)
                 h = h + engram_forward(cfg, params["engram"], h, input_ids)
             # training uses soft mask, inference uses hard
-            h, laux = mor_layer(cfg, mor_block[j], h, lt, token_mask=m,
-                                attention_mask=attention_mask, training=training)
+            h, laux, pre_moe = mor_layer(cfg, mor_block[j], h, lt, token_mask=m,
+                                         attention_mask=attention_mask, training=training,
+                                         lookahead_x=_la_get(la_buf, global_idx, m_la))
+            _la_push(la_buf, global_idx, pre_moe)
             block_aux = block_aux + laux
         # router aux averaged over depth (same as legacy)
         aux_mor = aux_mor + block_aux / Nr
@@ -1163,7 +1131,10 @@ def _forward_mor_middle_48(cfg, params, h, input_ids, attention_mask, training):
         if per_layer and i in cfg.engram_layers:
             h = h + engram_forward(cfg, params["engram"], h, input_ids)
         lt = cfg.layer_types[i]
-        h, a = mor_layer(cfg, block[i], h, lt, training=training, attention_mask=attention_mask)
+        h, a, pre_moe = mor_layer(cfg, block[i], h, lt, training=training,
+                                  attention_mask=attention_mask,
+                                  lookahead_x=_la_get(la_buf, i, m_la))
+        _la_push(la_buf, i, pre_moe)
         aux_suffix = aux_suffix + a
 
     aux_total = aux_prefix + a_router + aux_mor + aux_suffix
@@ -1253,7 +1224,8 @@ def forward(cfg, params, input_ids, training=False, attention_mask=None, return_
     _ckpt_mor = jax.remat(mor_layer, static_argnums=(0, 3, 6))
     _ckpt_moe = jax.remat(moe_forward, static_argnums=(0, 3))
 
-    h, a1 = _ckpt_mor(cfg, params["first"], h, "kda", None, attention_mask, training)
+    h, a1, _ = _ckpt_mor(cfg, params["first"], h, _first_layer_type(cfg), None, attention_mask, training,
+                         None)
     router_out = router_forward(cfg, params["router"], h, training)
     # router_forward now returns (depths, aux, probs) for STE; keep 2-tuple compat
     if len(router_out) == 3:
@@ -1278,6 +1250,8 @@ def forward(cfg, params, input_ids, training=False, attention_mask=None, return_
         aux_router_push = cfg.recursion_aux_coef * jnp.maximum(Nr_tmp - exp_depth_tmp, 0.0)
     aux_block_total = jnp.asarray(0.0)
     aux_last = jnp.asarray(0.0)
+    m_la = int(getattr(cfg, "msa2_lookahead", 2) or 0)
+    la_buf = []
 
     Nr = cfg.max_recursion_depth
     for step in range(1, Nr + 1):
@@ -1310,10 +1284,13 @@ def forward(cfg, params, input_ids, training=False, attention_mask=None, return_
 
             def do_block_dense(h_in):
                 bh, laux_acc = h_in, 0.0
+                lbuf = list(la_buf)
                 for i, lt in enumerate(cfg.layer_types):
-                    bh, laux = mor_layer(cfg, params["block"][i], bh, lt,
-                                         token_mask=m_hard, attention_mask=attention_mask,
-                                         training=False)
+                    bh, laux, tap = mor_layer(cfg, params["block"][i], bh, lt,
+                                              token_mask=m_hard, attention_mask=attention_mask,
+                                              training=False,
+                                              lookahead_x=_la_get(lbuf, i, m_la))
+                    _la_push(lbuf, i, tap)
                     laux_acc = laux_acc + laux
                 return bh, laux_acc
 
@@ -1354,8 +1331,10 @@ def forward(cfg, params, input_ids, training=False, attention_mask=None, return_
         # Per-layer remat: recompute each layer on backward (see above).
         block_aux = 0.0
         for i, lt in enumerate(cfg.layer_types):
-            h, laux = _ckpt_mor(cfg, params["block"][i], h, lt,
-                                m, attention_mask, True)
+            h, laux, tap = _ckpt_mor(cfg, params["block"][i], h, lt,
+                                     m, attention_mask, True,
+                                     _la_get(la_buf, i, m_la))
+            _la_push(la_buf, i, tap)
             block_aux = block_aux + laux
         aux = aux + block_aux / Nr
         aux_block_total = aux_block_total + block_aux

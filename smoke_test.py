@@ -28,9 +28,9 @@ def tinystories():
         max_seq_len=256, max_recursion_depth=4,
         num_experts=8, num_local_experts=8, num_shared_experts=1, top_k=1,
         router_hidden_size=64, kda_state_size=64, kda_chunk_size=16,
-        layer_types=["kda", "kda", "msa", "kda"],
+        layer_types=["msa", "msa", "msa", "msa"],
         load_balancing_loss_coef=0.01, rms_norm_eps=1e-6, initializer_range=0.02,
-        msa_block_size=64, msa_topk=4, msa_index_dim=32, msa_kl_coef=0.01,
+        msa_block_size=16, msa_topk=4, msa_index_dim=64, msa_kl_coef=0.02,
     )
 
 
@@ -38,12 +38,12 @@ def test_params_and_shape():
     cfg = tinystories()
     params = M.init_model(cfg, jax.random.PRNGKey(0))
     n = M.count_params(params)
-    # L1 fix: exact count for tinystories MSA config (85,255,816 with msa_index branch)
+    # Exact count for tinystories full-MSA2 config (84,896,960; first+block all MSA2)
     # Keep tight band + exact check to catch param regressions
-    print(f"[1] params: {n:,} (expected MSA tinystories 85,255,816)")
+    print(f"[1] params: {n:,} (expected MSA2 tinystories 84,896,960)")
     assert 80_000_000 < n < 90_000_000, n
     # Tight exact check: survives refactors that silently add/remove params
-    assert n == 85255816, f"param count drift: got {n}, expected 85255816"
+    assert n == 84896960, f"param count drift: got {n}, expected 84896960"
     ids = jnp.asarray(np.random.randint(0, 50257, (2, 64)))
     logits, aux, depths = M.forward(cfg, params, ids, training=False)
     assert logits.shape == (2, 64, 50257), logits.shape
@@ -115,11 +115,10 @@ def test_msa():
     assert jnp.isfinite(out_legacy).all()
     print(f"[3] MLA alias (MSA) OK")
 
-    # local block guarantee: with Bk=64, seq 64 => Nb=1, only block 0, always selected
-    # with seq 128, Bk=64 => Nb=2, topk=4 capped to 2, local block forced
+    # local block guarantee: with Bk=32, seq 64 => Nb=2, topk=1, local block forced
     cfg2 = MoREConfig(hidden_size=384, intermediate_size=1024, num_attention_heads=6,
                       num_key_value_heads=2, head_dim=64, max_seq_len=128,
-                      max_recursion_depth=4, layer_types=["kda","kda","msa","kda"],
+                      max_recursion_depth=4, layer_types=["msa","msa","msa","msa"],
                       msa_block_size=32, msa_topk=1, msa_index_dim=32, msa_kl_coef=0.01)
     p2 = M.init_msa(cfg2, jax.random.PRNGKey(0))
     x2 = jax.random.normal(jax.random.PRNGKey(1), (1, 64, 384))
@@ -160,7 +159,7 @@ def test_moR_gating():
         m = (depths >= step).astype(jnp.float32)
         h = h_prev
         for i, lt in enumerate(cfg.layer_types):
-            h, _ = M.mor_layer(cfg, params["block"][i], h, lt, token_mask=m)
+            h, _, _ = M.mor_layer(cfg, params["block"][i], h, lt, token_mask=m)
         assert jnp.allclose(h, h_prev), "frozen recursion steps must be identity"
     print("[4] MoR gating: frozen recursion steps are identity OK")
 
