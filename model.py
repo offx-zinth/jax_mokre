@@ -1158,7 +1158,7 @@ def forward(cfg, params, input_ids, training=False, attention_mask=None, return_
             attention_mask = attention_mask.reshape(-1, attention_mask.shape[-1])
     B, S = input_ids.shape
     # Fast path: flat 48 or middle-MoR 48 have their own forward (no first/last, no global recursion loop)
-    if len(cfg.layer_types) == 48:
+    if len(cfg.layer_types) in (24, 48):  # flat 24 / flat-48 / middle-MoR-48
         h0 = params["embed_tokens"][input_ids]
         h0 = rmsnorm(h0, params["embed_norm"], cfg.rms_norm_eps)
         if _is_mor_middle_48(cfg):
