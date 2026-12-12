@@ -273,9 +273,9 @@ def _layer_pattern_24():
 
 
 def get_500m_config(
-    hidden_size: int = 1024,
-    intermediate_size: int = 544,
-    num_experts: int = 8,
+    hidden_size: int = 384,
+    intermediate_size: int = 3072,
+    num_experts: int = 4,
     top_k: int = 2,
     vocab_size: int = 50257,
     engram_vocab_size: int = 32768,
@@ -287,10 +287,10 @@ def get_500m_config(
 ) -> "MoREConfig":
     """500M-class preset: 24 flat MSA2 layers, ~500M params excluding Engram.
 
-    Sizing (H=1024, d_h=128, H_q=H_I=8, d_I=64, E=8 top-2, I=544):
-    embed 51.46M + 25 attn/MoE stacks (first + 24 block) + last MoE + router
-    = 500,327,168 params excluding Engram (verified exactly on GPU via
-    via init_model/count_params). Engram (~36M: vocab 32768, 3- and 5-gram,
+    Sizing (H=384, d_h=96, H_q=H_I=4, d_I=64, E=4 top-2, I=3072):
+    embed 19.30M + 25 attn/MoE stacks (first + 24 block) + last MoE + router
+    = 488,409,960 params excluding Engram (analytic; verify on GPU via
+    init_model/count_params). Engram (~34M: vocab 32768, 3- and 5-gram,
     n_embed 512, 8 heads) is injected at layers 2 and 4 (indices 1, 3).
     """
     return MoREConfig(
@@ -298,9 +298,9 @@ def get_500m_config(
         max_seq_len=max_seq_len,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
-        num_attention_heads=hidden_size // 64,
+        num_attention_heads=hidden_size // 48,
         num_key_value_heads=8,
-        head_dim=64,
+        head_dim=48,
         num_recursion_blocks=1,
         max_recursion_depth=1,
         layer_types=_layer_pattern_24(),
@@ -320,11 +320,11 @@ def get_500m_config(
         msa_topk=128,
         msa_index_dim=64,
         msa_kl_coef=0.02,
-        msa2_head_dim=128,
-        msa2_num_heads=hidden_size // 128,
+        msa2_head_dim=96,
+        msa2_num_heads=hidden_size // 96,
         msa2_num_kv_heads=1,
         msa2_rope_dim=64,
-        msa2_index_heads=8,
+        msa2_index_heads=4,
         msa2_index_window=4,
         msa2_lookahead=2,
         msa2_kl_window=True,
