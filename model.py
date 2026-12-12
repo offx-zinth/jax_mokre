@@ -500,7 +500,7 @@ def msa2_forward(cfg, p, x, attention_mask=None, token_mask=None, training=False
 
     _, (out_stack, kl_stack, valid_stack) = jax.lax.scan(
         _chunk_step, None, (jnp.arange(nC), qC, topC, qidxC, qvC, qaC))
-    out = out_stack.transpose(1, 0, 2, 3, 4).reshape(B, S, NH * DV)
+    out = out_stack.transpose(1, 0, 2, 3).reshape(B, S, NH * DV)  # scan stack is 4-D: (nC,B,CQ,NH*d_v)
     out_proj = lin(out, _cast(p["o_w"], cd))
 
     aux = jnp.asarray(0.0, dtype=out_proj.dtype)
