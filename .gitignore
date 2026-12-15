@@ -1,2 +1,4 @@
 __pycache__/
 *.pyc
+# Private Kaggle notebook contains a hardcoded HF token — never commit.
+kaggle_train.ipynb

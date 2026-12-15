@@ -43,10 +43,10 @@ EPS = 1e-6
 _DTYPE_MAP = {"float32": jnp.float32, "bfloat16": jnp.bfloat16, "float16": jnp.float16}
 
 def _param_dtype(cfg) -> jnp.dtype:
-    return _DTYPE_MAP.get(getattr(cfg, "param_dtype", "float32"), jnp.float32)
+    return _DTYPE_MAP.get(getattr(cfg, "param_dtype", "bfloat16"), jnp.bfloat16)
 
 def _compute_dtype(cfg) -> jnp.dtype:
-    return _DTYPE_MAP.get(getattr(cfg, "compute_dtype", "float32"), jnp.float32)
+    return _DTYPE_MAP.get(getattr(cfg, "compute_dtype", "bfloat16"), jnp.bfloat16)
 
 
 def _build_rope_cos_sin(seq_len: int, head_dim: int, rope_dim: int, theta: float = 10000.0, dtype=jnp.float32):
@@ -640,14 +640,15 @@ def init_engram(cfg, key):
     total_N = sum(static["primes_list"])
     k1, k2, k3, k4 = jax.random.split(key, 4)
     std = cfg.initializer_range
+    pd = _param_dtype(cfg)
     return {
-        "embedding": jax.random.normal(k1, (total_N, D_head)) * std,
-        "value_w": init_linear(k2, H, num_ngrams * n_embed, std),
-        "key_w": init_linear(k3, H, num_ngrams * n_embed, std),
-        "conv_w": jax.random.normal(k4, (H, K)) * std,
-        "conv_norm_w": jnp.ones((H,)),
-        "key_norm_w": jnp.ones((H,)),
-        "query_norm_w": jnp.ones((H,)),
+        "embedding": (jax.random.normal(k1, (total_N, D_head)) * std).astype(pd),
+        "value_w": init_linear(k2, H, num_ngrams * n_embed, std, pd),
+        "key_w": init_linear(k3, H, num_ngrams * n_embed, std, pd),
+        "conv_w": (jax.random.normal(k4, (H, K)) * std).astype(pd),
+        "conv_norm_w": jnp.ones((H,), dtype=pd),
+        "key_norm_w": jnp.ones((H,), dtype=pd),
+        "query_norm_w": jnp.ones((H,), dtype=pd),
     }
 
 
@@ -719,6 +720,7 @@ def engram_forward(cfg, p, hidden, input_ids):
     gated = gate * value  # (B,S,H)
     # short conv: causal depthwise (groups=H), RMSNorm -> conv -> SiLU
     conv_in = rmsnorm(gated, p["conv_norm_w"], cfg.rms_norm_eps)  # (B,S,H)
+    conv_in = conv_in.astype(p["conv_w"].dtype)  # conv requires lhs/rhs dtype match
     conv_in_t = jnp.transpose(conv_in, (0, 2, 1))  # (B,H,S)
     pad_len = (K - 1) * dilation
     conv_in_padded = jnp.pad(conv_in_t, ((0, 0), (0, 0), (pad_len, 0)))
@@ -735,7 +737,7 @@ def engram_forward(cfg, p, hidden, input_ids):
     )  # (B,H,S)
     conv_out = jnp.transpose(conv_out, (0, 2, 1))  # (B,S,H)
     conv_out = jax.nn.silu(conv_out)
-    return gated + conv_out  # delta
+    return (gated + conv_out).astype(hidden.dtype)  # delta
 
 
 # ------------------------------------------------------------------- MoE
@@ -951,6 +953,30 @@ def _is_mor_middle_48(cfg):
     return len(cfg.layer_types) == 48 and cfg.max_recursion_depth == 4
 
 
+def _mor_middle_span(cfg):
+    """(start, end) of the looping middle span, or None for non-middle paths.
+
+    48-layer: (22, 26) depth-4 middle. 24-layer with mor_middle_only:
+    (6, 18) — middle 12 loop, 6 prefix + 6 suffix flat. Depth is dynamic
+    per token (MoR router chooses 1..max_recursion_depth); the loop bound
+    is the max, not a hardcode for every token."""
+    if _is_mor_middle_48(cfg):
+        return (22, 26)
+    if len(cfg.layer_types) == 24 and cfg.max_recursion_depth > 1 and getattr(cfg, "mor_middle_only", False):
+        return (6, 18)
+    return None
+
+
+def _is_recursive_24(cfg):
+    """24-layer block recursed up to depth 4 (24*4=96 block forwards max).
+
+    Uses the legacy recursion path (first + block x depth + last, per-token
+    router depth); flat-24 is the depth-1 case. Middle-only 24 (span above)
+    takes the middle-MoR path instead."""
+    return (len(cfg.layer_types) == 24 and cfg.max_recursion_depth > 1
+            and not getattr(cfg, "mor_middle_only", False))
+
+
 def _first_layer_type(cfg):
     """The pre-block 'first' layer follows the block pattern: blocks starting
     with msa get an MSA2 first layer; KDA-first (legacy) blocks keep KDA."""
@@ -1034,20 +1060,21 @@ def _forward_flat_48(cfg, params, h, input_ids, attention_mask, training):
     return h, aux
 
 
-def _forward_mor_middle_48(cfg, params, h, input_ids, attention_mask, training):
-    """48 layers with MoR depth-4 in the middle: 22 flat + 4 MoR x4 + 22 flat.
+def _forward_mor_middle_48(cfg, params, h, input_ids, attention_mask, training, span=(22, 26)):
+    """Middle-MoR: flat prefix + looping middle span + flat suffix.
 
-    Distinct params: 48 (22 prefix + 4 middle shared + 22 suffix). Forward passes:
-    22 + 4*4 + 22 = 60 layer forwards. The middle 4 (indices 22-25) are executed
-    with the same token-choice router (depth 4, STE) as the original MoRE.
-    Engram on layer 2 (index 1) fires inside the prefix.
+    Default span (22,26) is the 48-layer shape (22 + 4x4 + 22 = 60 forwards);
+    the 24-layer middle-only shape is (6,18): 6 + 12x4 + 6 = 60 forwards.
+    The middle span runs under the token-choice router (dynamic per-token
+    depth 1..max_recursion_depth, STE in training) — loop bound is the max,
+    tokens freeze after their chosen depth (dense masked execution in JAX).
 
     Returns (h, aux_total, depths, aux_router_lb, aux_router_push, aux_block_mor)
-    where depths is the per-token recursion depth for the middle block (1..4).
+    where depths is the per-token recursion depth for the middle block.
     """
     block = params["block"]
-    mor_start, mor_end = 22, 26  # central 4 layers
-    mor_block = [block[mor_start + j] for j in range(4)]
+    mor_start, mor_end = span
+    mor_block = [block[mor_start + j] for j in range(mor_end - mor_start)]
     mor_types = cfg.layer_types[mor_start:mor_end]
 
     # prefix
@@ -1123,7 +1150,8 @@ def _forward_mor_middle_48(cfg, params, h, input_ids, attention_mask, training):
             block_aux = block_aux + laux
         # router aux averaged over depth (same as legacy)
         aux_mor = aux_mor + block_aux / Nr
-        h = m[..., None] * h + (1.0 - m[..., None]) * h_prev
+        mc = m.astype(h.dtype)
+        h = mc[..., None] * h + (1.0 - mc[..., None]) * h_prev
 
     # suffix
     aux_suffix = jnp.asarray(0.0, dtype=h.dtype)
@@ -1148,6 +1176,7 @@ def forward(cfg, params, input_ids, training=False, attention_mask=None, return_
       {first, router_lb, router_push, block, last} (scalars, jnp).
     Supports three regimes:
       * legacy 4-layer block with MoR recursion (block len 4, depth 4)
+      * recursive 24 (block len 24, depth>1, e.g. 24x4=96 max) via legacy loop
       * flat 48 with no recursion (len 48, depth 1)
       * middle-MoR 48 (len 48, depth 4): 22 flat + 4 MoR x4 + 22 flat, same 4-depth router
     """
@@ -1158,12 +1187,13 @@ def forward(cfg, params, input_ids, training=False, attention_mask=None, return_
             attention_mask = attention_mask.reshape(-1, attention_mask.shape[-1])
     B, S = input_ids.shape
     # Fast path: flat 48 or middle-MoR 48 have their own forward (no first/last, no global recursion loop)
-    if len(cfg.layer_types) in (24, 48):  # flat 24 / flat-48 / middle-MoR-48
+    if len(cfg.layer_types) in (24, 48) and not _is_recursive_24(cfg):  # flat 24 / flat-48 / middle-MoR-48
         h0 = params["embed_tokens"][input_ids]
         h0 = rmsnorm(h0, params["embed_norm"], cfg.rms_norm_eps)
-        if _is_mor_middle_48(cfg):
+        _span = _mor_middle_span(cfg)
+        if _span is not None:
             h, aux, depths, aux_lb, aux_push, aux_mor, aux_pre, aux_suf = _forward_mor_middle_48(
-                cfg, params, h0, input_ids, attention_mask, training)
+                cfg, params, h0, input_ids, attention_mask, training, span=_span)
             # last layer (MoE only) still applied after the 48 (as in legacy, but now after suffix)
             residual = h
             h = rmsnorm(h, params["last"]["norm"], cfg.rms_norm_eps)
@@ -1216,6 +1246,7 @@ def forward(cfg, params, input_ids, training=False, attention_mask=None, return_
     use_global_engram = cfg.engram_enabled and "engram" in params and cfg.engram_layers is None
     if use_global_engram:
         h = h + engram_forward(cfg, params["engram"], h, input_ids)
+    per_layer_engram = cfg.engram_enabled and "engram" in params and cfg.engram_layers is not None
 
     # Per-layer remat (HBM): each attention/MoE layer is recomputed on backward,
     # so only per-layer INPUT activations (~33MB @16k) stay live across the
@@ -1283,9 +1314,11 @@ def forward(cfg, params, input_ids, training=False, attention_mask=None, return_
             use_gather = getattr(cfg, "enable_gather", False)
 
             def do_block_dense(h_in):
-                bh, laux_acc = h_in, 0.0
+                bh, laux_acc = h_in, jnp.asarray(0.0, dtype=h_in.dtype)
                 lbuf = list(la_buf)
                 for i, lt in enumerate(cfg.layer_types):
+                    if per_layer_engram and i in cfg.engram_layers:
+                        bh = bh + engram_forward(cfg, params["engram"], bh, input_ids)
                     bh, laux, tap = mor_layer(cfg, params["block"][i], bh, lt,
                                               token_mask=m_hard, attention_mask=attention_mask,
                                               training=False,
@@ -1314,7 +1347,7 @@ def forward(cfg, params, input_ids, training=False, attention_mask=None, return_
                 return do_block_dense(h_in)
 
             def skip_block(h_in):
-                return h_in, 0.0
+                return h_in, jnp.asarray(0.0, dtype=h_in.dtype)
 
             # Dispatch: dense is default, gather is opt-in
             if use_gather:
@@ -1323,7 +1356,8 @@ def forward(cfg, params, input_ids, training=False, attention_mask=None, return_
             else:
                 h_next, block_aux = jax.lax.cond(is_empty, skip_block, do_block_dense, h)
             # gating still hard for inference
-            h = m_hard[..., None] * h_next + (1.0 - m_hard[..., None]) * h_prev
+            mh = m_hard.astype(h_next.dtype)
+            h = mh[..., None] * h_next + (1.0 - mh[..., None]) * h_prev
             aux = aux + block_aux / Nr
             aux_block_total = aux_block_total + block_aux
             continue
@@ -1331,6 +1365,8 @@ def forward(cfg, params, input_ids, training=False, attention_mask=None, return_
         # Per-layer remat: recompute each layer on backward (see above).
         block_aux = 0.0
         for i, lt in enumerate(cfg.layer_types):
+            if per_layer_engram and i in cfg.engram_layers:
+                h = h + engram_forward(cfg, params["engram"], h, input_ids)
             h, laux, tap = _ckpt_mor(cfg, params["block"][i], h, lt,
                                      m, attention_mask, True,
                                      _la_get(la_buf, i, m_la))
@@ -1339,7 +1375,8 @@ def forward(cfg, params, input_ids, training=False, attention_mask=None, return_
         aux = aux + block_aux / Nr
         aux_block_total = aux_block_total + block_aux
         # token-wise gating uses same STE mask (hard forward, soft backward)
-        h = m[..., None] * h + (1.0 - m[..., None]) * h_prev
+        mc = m.astype(h.dtype)
+        h = mc[..., None] * h + (1.0 - mc[..., None]) * h_prev
 
     # last layer (MoE only, rematted like the rest on the training path)
     residual = h

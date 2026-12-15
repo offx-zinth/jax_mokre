@@ -38,6 +38,7 @@ class MoREConfig:
 
     num_recursion_blocks: int = 1
     max_recursion_depth: int = 4
+    mor_middle_only: bool = False  # recurse only middle span (24: 6+12xD+6; 48: 22+4xD+22), dynamic per-token depth via router
     layer_types: list = field(default_factory=lambda: ["msa", "msa", "msa", "msa"])  # full MSA2
 
     router_hidden_size: int = 64
@@ -99,8 +100,8 @@ class MoREConfig:
     # --- DType policy (TPU throughput) ---
     # param_dtype: storage dtype for params (float32 default for determinism; use "bfloat16" on TPU)
     # compute_dtype: matmul dtype; rmsnorm always stays in float32 for stability
-    param_dtype: str = "float32"
-    compute_dtype: str = "float32"
+    param_dtype: str = "bfloat16"
+    compute_dtype: str = "bfloat16"
 
     # --- Inference gather (H4/SCALE3) ---
     # If True, uses experimental ordered gather for active tokens at inference
@@ -159,6 +160,8 @@ class MoREConfig:
         assert self.hidden_size == self.num_attention_heads * self.head_dim
         assert self.num_attention_heads % self.num_key_value_heads == 0
         self.num_local_experts = self.num_local_experts or self.num_experts
+        if self.mor_middle_only:
+            assert len(self.layer_types) in (24, 48) and self.max_recursion_depth > 1, "mor_middle_only needs len 24/48 and depth>1"
         # MSA2 sanity
         assert self.msa_block_size >= 8 and self.msa_block_size <= 512
         assert self.msa_topk >= 1
@@ -227,6 +230,11 @@ class MoREConfig:
     @property
     def total_forward_layers(self) -> int:
         """Total transformer layer forward passes (attention+MoE) per token."""
+        if len(self.layer_types) == 24 and self.max_recursion_depth > 1:
+            if self.mor_middle_only:  # 6 prefix + 12 middle x depth + 6 suffix + last
+                return 6 + 12 * self.max_recursion_depth + 6 + 1
+            # recursive-24: first + 24 block layers x depth + last (MoE)
+            return 1 + 24 * self.max_recursion_depth + 1
         if len(self.layer_types) in (24, 48, 93, 192):
             # flat unique layers, no recursion sharing
             return len(self.layer_types)
@@ -273,42 +281,49 @@ def _layer_pattern_24():
 
 
 def get_500m_config(
-    hidden_size: int = 384,
-    intermediate_size: int = 3072,
-    num_experts: int = 4,
+    hidden_size: int = 1024,
+    intermediate_size: int = 1280,
+    num_experts: int = 8,
     top_k: int = 2,
     vocab_size: int = 50257,
-    engram_vocab_size: int = 32768,
-    engram_n_embed: int = 512,
-    engram_n_head: int = 8,
-    param_dtype: str = "float32",
-    compute_dtype: str = "float32",
+    param_dtype: str = "bfloat16",
+    compute_dtype: str = "bfloat16",
     max_seq_len: int = 2048,
 ) -> "MoREConfig":
-    """500M-class preset: 24 flat MSA2 layers, ~500M params excluding Engram.
+    """1B middle-MoR preset: 24 distinct MSA2 layers, only the middle
+    12 loop (6 prefix + 12 x depth4 + 6 suffix = 60 forwards max) at
+    H=1024, I=1280 (=10x128 MXU tiles), E=8 top-2 + 1 shared (name
+    retained from the original 500M/H=384 preset). Middle depth is
+    dynamic per token (MoR router chooses 1..4, STE in training);
+    loop bound 4 is the max, not a hardcode for every token. No
+    Engram in this preset.
 
-    Sizing (H=384, d_h=96, H_q=H_I=4, d_I=64, E=4 top-2, I=3072):
-    embed 19.30M + 25 attn/MoE stacks (first + 24 block) + last MoE + router
-    = 488,409,960 params excluding Engram (analytic; verify on GPU via
-    init_model/count_params). Engram (~34M: vocab 32768, 3- and 5-gram,
-    n_embed 512, 8 heads) is injected at layers 2 and 4 (indices 1, 3).
+    Body (distinct params, excl. tied vocab embed/LM-head) =
+    24 block + last MoE stacks. Per-token active body = dense attn
+    + shared expert + top-2 of 8 routed experts + routers:
+    350,281,728 of 940,106,752 = 37.26% distinct (37.35% counting
+    max-depth param-forwards). 5-6% active is impossible at E=8
+    (expert-only floor 3/9=33.3%). Allocated total incl. embed,
+    router and the unused first stack: 1,029,399,680 (~1.03B;
+    analytic, verify via init_model/count_params).
     """
     return MoREConfig(
         vocab_size=vocab_size,
         max_seq_len=max_seq_len,
         hidden_size=hidden_size,
         intermediate_size=intermediate_size,
-        num_attention_heads=hidden_size // 48,
-        num_key_value_heads=8,
-        head_dim=48,
+        num_attention_heads=hidden_size // 64,
+        num_key_value_heads=max(1, (hidden_size // 64) // 2),
+        head_dim=64,
         num_recursion_blocks=1,
-        max_recursion_depth=1,
+        max_recursion_depth=4,
+        mor_middle_only=True,
         layer_types=_layer_pattern_24(),
         router_hidden_size=128,
         load_balancing_loss_coef=0.02,
         recursion_aux_coef=0.07,
         router_z_loss_coef=0.001,
-        capacity_factor=1.5,
+        capacity_factor=1.25,
         num_experts=num_experts,
         num_shared_experts=1,
         num_local_experts=num_experts,
@@ -320,26 +335,17 @@ def get_500m_config(
         msa_topk=128,
         msa_index_dim=64,
         msa_kl_coef=0.02,
-        msa2_head_dim=96,
-        msa2_num_heads=hidden_size // 96,
+        msa2_head_dim=128,
+        msa2_num_heads=hidden_size // 128,
         msa2_num_kv_heads=1,
         msa2_rope_dim=64,
-        msa2_index_heads=4,
+        msa2_index_heads=hidden_size // 128,
         msa2_index_window=4,
         msa2_lookahead=2,
         msa2_kl_window=True,
         param_dtype=param_dtype,
         compute_dtype=compute_dtype,
-        engram_enabled=True,
-        engram_vocab_size=engram_vocab_size,
-        engram_max_ngram=5,
-        engram_n_embed=engram_n_embed,
-        engram_n_head=engram_n_head,
-        engram_kernel_size=4,
-        engram_seed=0,
-        engram_pad_id=0,
-        engram_layers=[1, 3],
-        engram_ngrams=[3, 5],
+        engram_enabled=False,
     )
 
 

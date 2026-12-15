@@ -181,6 +181,115 @@ def stream_iter(shards: list[np.ndarray], batch_size: int, seq_len: int,
                 yield next(it)
         order = rng.permutation(len(shards))
 
+
+def _load_tinystories_shard(fname, gi, split, data_dir, tokenizer):
+    """Download one parquet -> tokenize to npy cache -> delete parquet blob.
+    Returns mmap array. Disk cost after return: npy cache only."""
+    os.makedirs(data_dir, exist_ok=True)
+    cache = os.path.join(data_dir, f"{split}_rshard{gi}.npy")
+    if os.path.exists(cache):
+        return np.load(cache, mmap_mode="r")
+    p = hf_hub_download(REPO, fname, repo_type="dataset", cache_dir=data_dir)
+    try:
+        nrows = pq.read_metadata(p).num_rows
+        cap = nrows * 400 + 1_000_000
+        arr = np.empty(cap, dtype=np.uint16)
+        arr, pos, _n, _t = _tokenize_shard(p, tokenizer, None, arr, 0)
+        np.save(cache, arr[:pos])
+        print(f"  [rolling] shard {gi} tokenized {pos:,} tokens -> {cache}", flush=True)
+    finally:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    return np.load(cache, mmap_mode="r")
+
+
+def rolling_window_iter(split, tokenizer, data_dir, batch_size, seq_len, total_steps,
+                        window=4, rng=None, max_files=None, load_shard_fn=None, n_shards=None,
+                        delete_on_evict=False):
+    """Rolling-window streaming for Kaggle-class hosts (and anywhere else):
+    only `window` tokenized shards are mapped at once; the next shard is
+    downloaded+tokenized in a background thread while training proceeds on
+    the current window (CPU tokenization hidden under TPU compute).
+    RAM ~ window shard pages; disk ~ window npy caches (parquet blobs
+    deleted after tokenize). Yields exactly `total_steps` batches, cycling
+    shards in shuffled epochs. `load_shard_fn(gi)->arr` injectable for tests
+    (then `n_shards` gives the shard count instead of listing the repo)."""
+    import collections
+    from concurrent.futures import ThreadPoolExecutor
+    if rng is None:
+        rng = np.random.default_rng(0)
+    _real_loader = load_shard_fn is None
+    if load_shard_fn is not None and n_shards is not None:
+        files = list(range(int(n_shards)))
+    else:
+        files = list_parquet(split)
+        if max_files:
+            files = files[:max_files]
+        if load_shard_fn is None:
+            load_shard_fn = lambda gi: _load_tinystories_shard(files[gi], gi, split, data_dir, tokenizer)
+    n = len(files)
+    if n == 0:
+        raise ValueError(f"no shards for split={split}")
+    window = max(1, min(int(window), n))
+    steps_per_shard = max(int(total_steps) // max(n, 1), 1)
+    perm = [int(x) for x in rng.permutation(n)]
+    next_ptr = 0
+    win: collections.OrderedDict = collections.OrderedDict()  # gi -> (arr, iter)
+    pending: dict = {}
+    ex = ThreadPoolExecutor(max_workers=1)
+    def _add(gi):
+        arr = load_shard_fn(int(gi))
+        win[int(gi)] = (arr, make_iter(arr, batch_size, seq_len, rng))
+    def _prefetch(gi):
+        gi = int(gi)
+        if gi not in win and gi not in pending:
+            pending[gi] = ex.submit(load_shard_fn, gi)
+    def _take_pending(gi):
+        gi = int(gi)
+        arr = pending.pop(gi).result()
+        win[gi] = (arr, make_iter(arr, batch_size, seq_len, rng))
+    # first shard sync, rest of window + next prefetched in background
+    _add(perm[0]); next_ptr = 1
+    while len(win) + len(pending) < window and next_ptr < n:
+        _prefetch(perm[next_ptr]); next_ptr += 1
+    emitted = 0
+    try:
+        while emitted < int(total_steps):
+            if len(win) < window and pending:
+                _take_pending(next(iter(pending)))
+            if not win:  # all futures done next loop iteration after take; guard
+                gi = next(iter(pending)); _take_pending(gi)
+            gis = list(win.keys())
+            gi = gis[emitted % len(gis)]
+            yield next(win[gi][1])
+            emitted += 1
+            if emitted % steps_per_shard == 0 and emitted < int(total_steps):
+                # slide: evict LRU shard, pull in prefetched next
+                _old_gi, _old = win.popitem(last=False)
+                if delete_on_evict and _real_loader:  # tight-disk hosts (Kaggle 20GB): drop npy too
+                    try:
+                        os.remove(os.path.join(data_dir, f"{split}_rshard{_old_gi}.npy"))
+                    except OSError:
+                        pass
+                if next_ptr >= n:  # epoch wrap: reshuffle, npy caches reused
+                    perm = [int(x) for x in rng.permutation(n)]
+                    next_ptr = 0
+                if next_ptr < n:
+                    gi_next = perm[next_ptr]; next_ptr += 1
+                    if gi_next in pending:
+                        _take_pending(gi_next)
+                    elif gi_next not in win:
+                        _add(gi_next)
+                while len(win) + len(pending) < window and next_ptr < n:
+                    _prefetch(perm[next_ptr]); next_ptr += 1
+    finally:
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass  # interpreter teardown races executor threads; nothing to clean
+
 # ---------------------------------------------------------------------------
 # FineWeb-Edu loader (EleutherAI/fineweb-edu-dedup-10b style).
 # Works with the local subset parquet file(s) already downloaded; each shard is

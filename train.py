@@ -15,6 +15,13 @@ import os
 import pickle
 import time
 
+# Persistent XLA compilation cache: MUST be set before `import jax` so every
+# run/session reuses compiled kernels (same shapes/seq buckets). Defaults to
+# ./jax_cache in cwd (Kaggle /kaggle/working); optionally synced to/from the
+# HF hub repo in HF_CKPT_REPO (see _hf_download_cache in main).
+os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", os.path.join(os.getcwd(), "jax_cache"))
+os.makedirs(os.environ["JAX_COMPILATION_CACHE_DIR"], exist_ok=True)
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -88,7 +95,11 @@ def chunked_ce(cfg, Wt, hidden, labels, chunk):
 def make_loss_fn(cfg, ce_chunk, remat):
     def _fwd(params, x):
         return M.forward(cfg, params, x, training=True, return_hidden=True)
-    fwd = jax.remat(_fwd) if remat else _fwd
+    # Legacy recursion (len-4 block / recursive-24) already rematerializes
+    # per layer inside forward (_ckpt_mor); an outer remat here would
+    # recompute the whole forward again in backward (double recompute).
+    _legacy = len(cfg.layer_types) == 4 or M._is_recursive_24(cfg)
+    fwd = jax.remat(_fwd) if (remat and not _legacy) else _fwd
 
     def loss_fn(params, x, y):
         hidden, aux, _ = fwd(params, x)
@@ -120,109 +131,306 @@ def make_train_step(cfg, opt, ce_chunk, dist, remat=True):
     return jax.jit(step)
 
 
-def _make_param_shardings(params, mesh):
-    """Build sharding pytree for params: embed_tokens on vocab/model, experts on E."""
+def _make_shardings(tree, mesh):
+    """FSDP sharding pytree: shard each array leaf on the mesh "model" axis
+    along its first dimension divisible by the model-axis size (replicated
+    if none / no model axis). Works for params and optimizer state (moments
+    mirror param shapes); non-array leaves (optax counts) pass through.
+
+    Expert weights (E,M,H): axis0 (E) when divisible, else axis1 — either is
+    ZeRO-3 sharding (GSPMD all-gathers per matmul). Embed (50257,H): axis0
+    indivisible -> hidden axis. This is the memory win on v5e-8: states
+    (params+grads+Adam) drop from ~29GB replicated to ~29GB/n_model per
+    device for this ~2.9B bf16 preset."""
     from jax.sharding import NamedSharding, PartitionSpec as P
-    def spec_for_path(path, val):
-        # path is tuple of keys like ('embed_tokens',) or ('block', 0, 'moe', 'expert_gate_w')
-        p = "/".join(str(k) for k in path)
-        if isinstance(val, jnp.ndarray):
-            if val.ndim == 2 and "embed_tokens" in p:
-                # (vocab, hidden) -> shard hidden on model (vocab 50257 %4 !=0, can't shard vocab)
-                return NamedSharding(mesh, P(None, "model") if "model" in mesh.axis_names else P(None))
-            if val.ndim == 3 and "expert" in p:
-                # (E, M, H) or (E, H, M) -> shard E on model
-                return NamedSharding(mesh, P("model", None, None) if "model" in mesh.axis_names else P(None))
-            if val.ndim == 2 and val.shape[0] == 50257:
-                return NamedSharding(mesh, P(None, "model") if "model" in mesh.axis_names else P(None))
-        # default: replicated (or data-sharded if needed)
+    if mesh is None or "model" not in mesh.axis_names:
+        return jax.tree_util.tree_map(
+            lambda v: NamedSharding(mesh, P()) if isinstance(v, jax.Array) else v, tree)
+    ms = mesh.shape["model"]
+    def _spec(v):
+        if not isinstance(v, jax.Array) or v.ndim == 0:
+            return v if not isinstance(v, jax.Array) else NamedSharding(mesh, P())
+        for ax in range(v.ndim):
+            if v.shape[ax] % ms == 0:
+                spec = [None] * v.ndim
+                spec[ax] = "model"
+                return NamedSharding(mesh, P(*spec))
         return NamedSharding(mesh, P())
-    # jax.tree_util.tree_map_with_path available in newer JAX
-    try:
-        from jax.tree_util import tree_map_with_path
-        return tree_map_with_path(lambda path, v: spec_for_path(path, v) if isinstance(v, jnp.ndarray) else v, params)
-    except ImportError:
-        # fallback: replicate all
-        return jax.tree_util.tree_map(lambda v: NamedSharding(mesh, P()) if isinstance(v, jnp.ndarray) else v, params)
+    return jax.tree_util.tree_map(_spec, tree)
 
 
-def make_train_step_pjit(cfg, opt, ce_chunk, mesh=None, remat=True):
-    """pjit/FSDP variant for large-scale: shards params across mesh (data, model).
+def _make_param_shardings(params, mesh):
+    return _make_shardings(params, mesh)
 
-    Data-parallel via pmap is used by make_train_step when len(devices)>1.
-    For H>=1024 or E>=16 where replication would OOM (250M params ~1GB bf16
-    replicated ×8 = 8GB), use this pjit path with explicit sharding:
 
-        from jax.sharding import Mesh
-        mesh = Mesh(np.array(jax.devices()).reshape(2,4), ("data","model"))
-        step_fn = make_train_step_pjit(cfg, opt, 32, mesh=mesh)
-        # Params will be auto-sharded: embed_tokens on vocab/model, experts on E.
-        # Batch is sharded on "data".
+def make_train_step_pjit(cfg, opt, ce_chunk, mesh=None, remat=True, params=None, opt_state=None):
+    """pjit DP+FSDP step on an explicit mesh (axes "data" and/or "model").
 
-    If mesh is None this falls back to jit (same as make_train_step single-host).
+    Params/optimizer state are sharded on "model" (ZeRO-3/FSDP via
+    _make_shardings, in AND out shardings so buffers stay sharded across
+    steps — no per-step all-gather-to-replicated); batch is sharded on
+    "data". Local losses/grads are scaled by 1/data_degree inside the step
+    so GSPMD's all-reduce yields the global-batch mean (matching pmap pmean).
+
+    Requires example params/opt_state pytrees to derive shardings; falls
+    back to plain jit if mesh/params are missing or sharding construction
+    fails (caller in main() passes both and device_puts sharded state).
     """
     loss_fn = make_loss_fn(cfg, ce_chunk, remat)
+    has_data = mesh is not None and "data" in mesh.axis_names
+    ndata = mesh.shape["data"] if has_data else 1
 
     def step(params, opt_state, x, y, lr):
         (loss, (ce, aux)), grads = jax.value_and_grad(loss_fn, has_aux=True)(params, x, y)
-        # NOTE: for pjit/shard_map, grads are already sharded on data axis;
-        # do NOT pmean here unless inside a named axis context (pmap/shard_map).
-        # Keeping this as no-op for single-host mesh avoids unbound axis error.
-        # For multi-host data-parallel with shard_map, caller should wrap step
-        # with shard_map and handle reduction externally.
+        if has_data and ndata > 1:
+            # Local mean -> global mean: GSPMD all-reduces (sums) replicated
+            # outputs/grads across the data axis, so scale by 1/ndata here.
+            # (jax.lax.psum by axis_name is shard_map-only; not used.)
+            grads = jax.tree_util.tree_map(lambda g: g / ndata, grads)
+            loss, ce, aux = loss / ndata, ce / ndata, aux / ndata
         opt_state = _set_lr_in_state(opt_state, lr)
         updates, opt_state = opt.update(grads, opt_state, params)
         params = optax.apply_updates(params, updates)
         return params, opt_state, loss, ce, aux
 
-    if mesh is None:
+    if mesh is None or params is None or opt_state is None:
         return jax.jit(step)
     from jax.sharding import NamedSharding, PartitionSpec as P
-    # M4 fix: real sharding instead of stub. Build in/out shardings.
-    # Data sharding for batch (B,S) -> data axis
-    data_sharding = NamedSharding(mesh, P("data", None) if "data" in mesh.axis_names else P())
-    # We create a dummy params pytree to derive spec shapes; but we can lazily use jit with in_shardings as pytrees
-    # Here we return a jit with explicit in_shardings that will be resolved at call time via device_put.
-    # To allow caller to pass already-sharded arrays, we use jit with shardings.
-    # Note: opt_state sharding mirrors params (replicated or model-sharded for Adam moments).
-    # Use jit with static mesh: caller should device_put params with _make_param_shardings before first step.
     try:
-        # Attempt to create a pjit with explicit shardings; if this fails we fall back to jit
-        return jax.jit(
+        param_sh = _make_shardings(params, mesh)
+        opt_sh = _make_shardings(opt_state, mesh)
+        data_sharding = NamedSharding(mesh, P("data", None) if has_data else P())
+        jitted = jax.jit(
             step,
-            in_shardings=(None, None, data_sharding, data_sharding, None),
-            out_shardings=(None, None, None, None, None),
+            in_shardings=(param_sh, opt_sh, data_sharding, data_sharding, None),
+            out_shardings=(param_sh, opt_sh, None, None, None),
         )
+        def run(*a):
+            with jax.set_mesh(mesh):
+                return jitted(*a)
+        return run
     except Exception as e:
         print(f"  [pjit] warning: could not create sharded jit ({e}), falling back to jit")
         return jax.jit(step)
 
 
-def make_gen_step(cfg):
-    @jax.jit
+def make_gen_step(cfg, param_shardings=None, mesh=None):
     def step(params, ids):
         logits, _, _ = M.forward(cfg, params, ids, training=False)
         return jnp.argmax(logits[:, -1, :], axis=-1)
-    return step
+    if param_shardings is not None and mesh is not None:
+        jitted = jax.jit(step, in_shardings=(param_shardings, None), out_shardings=None)
+        def run(params, ids):
+            with jax.set_mesh(mesh):
+                return jitted(params, ids)
+        return run
+    return jax.jit(step)
 
 
 CKPT_VERSION = 2
 
-def save_state(path, cfg, params, opt_state, step, key):
+def save_state(path, cfg, params, opt_state, step, key, include_opt=True):
     import dataclasses
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
     # L4 fix: explicit asdict + version tag, not raw __dict__
     cfg_dict = dataclasses.asdict(cfg) if dataclasses.is_dataclass(cfg) else dict(cfg.__dict__)
-    with open(path, "wb") as f:
+    # Atomic: write tmp + fsync + replace, so a crash mid-save never
+    # corrupts the previous good checkpoint (Kaggle session kills).
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
         pickle.dump({
             "version": CKPT_VERSION,
             "config": cfg_dict,
             "params": params,
-            "opt_state": opt_state,
+            "opt_state": opt_state if include_opt else None,
             "step": step,
             "key": key,
-        }, f)
-    print(f"  checkpoint v{CKPT_VERSION} -> {path}")
+        }, f, protocol=4)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    print(f"  checkpoint v{CKPT_VERSION} -> {path}{' (params-only)' if not include_opt else ''}")
+
+
+def _pack_tree_chunks(tree, max_bytes=512 * 1024 * 1024):
+    """Serialize an array pytree to in-memory ZIP chunks (no disk).
+
+    Returns (chunks, treedef_b64, paths): chunks = [(bytes, [leaf_idx...])],
+    paths = [tuple,...] for array leaves in flatten order. Pure/numpy-only
+    so it is unit-testable without network or TPU."""
+    import base64
+    import io
+    import zipfile
+    leaves, treedef = jax.tree_util.tree_flatten(tree)
+    arr_leaves = [l for l in leaves if isinstance(l, jax.Array)]
+    paths = []
+    def _collect(path, leaf):
+        if isinstance(leaf, jax.Array):
+            paths.append(tuple(str(p) for p in path))
+        return leaf
+    jax.tree_util.tree_map_with_path(_collect, tree)
+    chunks, buf, idxs, nbytes = [], io.BytesIO(), [], 0
+    zf = zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED)
+    for li, leaf in enumerate(arr_leaves):
+        arr = np.asarray(leaf)
+        if idxs and nbytes + arr.nbytes > max_bytes:
+            zf.close(); chunks.append((buf.getvalue(), idxs)); buf = io.BytesIO(); zf = zipfile.ZipFile(buf, "w", zipfile.ZIP_STORED); idxs, nbytes = [], 0
+        bio = io.BytesIO(); np.save(bio, arr)
+        zf.writestr(f"a{li}.npy", bio.getvalue())
+        idxs.append(li); nbytes += arr.nbytes
+    if idxs:
+        zf.close(); chunks.append((buf.getvalue(), idxs))
+    else:
+        zf.close()
+    return chunks, base64.b64encode(pickle.dumps(treedef)).decode(), paths
+
+
+def _unpack_tree_chunks(chunks, treedef_b64, n_leaves):
+    """Inverse of _pack_tree_chunks for one tree (given its chunk list)."""
+    import base64
+    import io
+    import zipfile
+    out = [None] * n_leaves
+    for data, _idxs in chunks:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            for name in z.namelist():
+                li = int(name[1:-4])
+                arr = np.load(io.BytesIO(z.read(name)))
+                if arr.dtype.kind == "V" and arr.dtype.itemsize == 2:  # bf16 saved as void2
+                    import ml_dtypes
+                    arr = arr.view(ml_dtypes.bfloat16)
+                out[li] = jnp.asarray(arr)
+    treedef = pickle.loads(base64.b64decode(treedef_b64))
+    return jax.tree_util.tree_unflatten(treedef, out)
+
+
+def hf_save_state_direct(repo, token, cfg, params, opt_state, step, key, include_opt=True, api=None):
+    """Stream a full checkpoint straight to HF Hub — nothing touches disk.
+
+    Leaves are packed into <=512MB in-memory ZIP chunks (peak RAM ~1GB) and
+    uploaded one by one; manifest.json goes LAST (commit marker: a step
+    without manifest is incomplete and ignored on resume). Remote rotation
+    keeps newest 2 step dirs. `api` injectable for tests."""
+    import dataclasses
+    import io
+    import json as _json
+    if api is None:
+        from huggingface_hub import HfApi
+        api = HfApi(token=token)
+    manifest = {"step": int(step), "key": [int(x) for x in np.asarray(key).tolist()],
+                "cfg": dataclasses.asdict(cfg) if dataclasses.is_dataclass(cfg) else dict(cfg.__dict__),
+                "chunks": []}
+    for tree_name, tree in (("params", params), ("opt", opt_state if include_opt else None)):
+        if tree is None:
+            manifest[tree_name + "_treedef"] = None
+            manifest[tree_name + "_paths"] = []
+            continue
+        chunks, td_b64, paths = _pack_tree_chunks(tree)
+        manifest[tree_name + "_treedef"] = td_b64
+        manifest[tree_name + "_paths"] = [list(p) for p in paths]
+        for ci, (data, _idxs) in enumerate(chunks):
+            fname = f"ckpt/step{int(step)}/{tree_name}_{ci}.npz"
+            api.upload_file(path_or_fileobj=io.BytesIO(data), path_in_repo=fname,
+                            repo_id=repo, repo_type="model")
+            manifest["chunks"].append({"file": fname, "tree": tree_name})
+    api.upload_file(path_or_fileobj=io.BytesIO(_json.dumps(manifest).encode()),
+                    path_in_repo=f"ckpt/step{int(step)}/manifest.json",
+                    repo_id=repo, repo_type="model")
+    # remote rotation: keep newest 2 step dirs (best-effort)
+    try:
+        from huggingface_hub import list_repo_files
+        import re as _re
+        files = list_repo_files(repo, repo_type="model", token=token)
+        steps = sorted({int(m.group(1)) for f in files for m in [_re.match(r"ckpt/step(\d+)/", f)] if m})
+        for s in steps[:-2]:
+            for f in files:
+                if f.startswith(f"ckpt/step{s}/"):
+                    api.delete_file(f, repo_id=repo, repo_type="model")
+    except Exception as e:
+        print(f"  [hf-ckpt] remote prune skipped ({type(e).__name__})", flush=True)
+    print(f"  [hf-ckpt] step {step} streamed to HF {repo} (no local file)", flush=True)
+
+
+def hf_load_state(repo, token, step=None):
+    """Load a direct-to-HF checkpoint (see hf_save_state_direct)."""
+    import io
+    import json as _json
+    import zipfile
+    from huggingface_hub import hf_hub_download, list_repo_files
+    import re as _re
+    files = list_repo_files(repo, repo_type="model", token=token)
+    mans = sorted({int(m.group(1)) for f in files for m in [_re.match(r"ckpt/step(\d+)/manifest\.json$", f)] if m})
+    if not mans:
+        raise FileNotFoundError(f"no ckpt/step*/manifest.json in {repo}")
+    use_step = int(step) if step is not None else mans[-1]
+    mp = hf_hub_download(repo, f"ckpt/step{use_step}/manifest.json", repo_type="model", token=token)
+    manifest = _json.loads(open(mp, "rb").read())
+    trees = {}
+    for tree_name in ("params", "opt"):
+        td = manifest.get(tree_name + "_treedef")
+        if td is None:
+            trees[tree_name] = None
+            continue
+        n_leaves = len(manifest[tree_name + "_paths"])
+        chunks = []
+        for ci, ch in enumerate([c for c in manifest["chunks"] if c["tree"] == tree_name]):
+            fp = hf_hub_download(repo, ch["file"], repo_type="model", token=token)
+            chunks.append((open(fp, "rb").read(), None))
+        trees[tree_name] = _unpack_tree_chunks(chunks, td, n_leaves)
+    st = {"version": CKPT_VERSION, "params": trees["params"], "opt_state": trees["opt"],
+          "step": int(manifest.get("step", use_step)), "key": jax.random.PRNGKey(0)}
+    try:
+        st["key"] = jax.numpy.asarray(manifest["key"], dtype=jax.numpy.uint32)
+    except Exception:
+        pass
+    try:
+        cfgd = manifest.get("cfg") or {}
+        st["config_obj"] = MoREConfig(**{k: v for k, v in cfgd.items() if k in MoREConfig.__dataclass_fields__})
+    except Exception:
+        st["config_obj"] = None
+    return st
+
+
+def _zip_cache(cache_dir, zip_path):
+    import zipfile
+    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_STORED) as z:
+        for root, _dirs, files in os.walk(cache_dir):
+            for fn in files:
+                fp = os.path.join(root, fn)
+                z.write(fp, os.path.relpath(fp, cache_dir))
+
+
+def _hf_download_cache(cache_dir, repo, token):
+    """Pull jax_cache.zip from HF hub into cache_dir (before first compile)."""
+    try:
+        if os.path.isdir(cache_dir) and os.listdir(cache_dir):
+            print(f"  [cache] local cache present ({len(os.listdir(cache_dir))} files), skipping HF download", flush=True)
+            return
+        from huggingface_hub import hf_hub_download
+        zp = hf_hub_download(repo, "jax_cache.zip", repo_type="model", token=token)
+        import zipfile
+        with zipfile.ZipFile(zp) as z:
+            z.extractall(cache_dir)
+        print(f"  [cache] restored compilation cache from HF {repo}", flush=True)
+    except Exception as e:
+        print(f"  [cache] HF cache download skipped ({type(e).__name__}: {str(e)[:120]})", flush=True)
+
+
+def _hf_upload_cache_async(cache_dir, repo, token):
+    """Background zip (stored, no CPU compression) + upload of compile cache."""
+    import tempfile
+    import threading
+    def _job():
+        try:
+            zp = os.path.join(tempfile.gettempdir(), "jax_cache.zip")
+            _zip_cache(cache_dir, zp)
+            from huggingface_hub import HfApi
+            HfApi(token=token).upload_file(path_or_fileobj=zp, path_in_repo="jax_cache.zip",
+                                            repo_id=repo, repo_type="model")
+            print("  [cache] uploaded jax_cache.zip to HF", flush=True)
+        except Exception as e:
+            print(f"  [cache] HF cache upload skipped ({type(e).__name__}: {str(e)[:120]})", flush=True)
+    threading.Thread(target=_job, daemon=True).start()
 
 
 def hf_publish(path, repo, token, keep=3):
@@ -299,6 +507,21 @@ def _first(p):
     return p
 
 
+def _seq_bucket(progress, start=2048, final=1000000):
+    """Log curriculum bucket: start -> final (1M) geometric in training
+    progress, snapped down to a power-of-two multiple of start (final
+    bucket is exactly `final`). Attention budget stays fixed at
+    msa_block_size*msa_topk tokens/query (2048 in the 500m preset) at
+    every bucket — only the training window grows."""
+    if progress >= 1.0:
+        return int(final)
+    if progress <= 0.0 or final <= start:
+        return int(start)
+    seq = start * (final / start) ** progress
+    b = start * (2 ** int(np.floor(np.log2(max(seq / start, 1.0)))))
+    return int(min(b, final))
+
+
 def schedule(step, lr, lr_min, warmup, total):
     if step < warmup:
         return lr * (step + 1) / warmup
@@ -325,13 +548,13 @@ def build_config(args) -> MoREConfig:
             compute_dtype=getattr(args, "compute_dtype", "bfloat16"),
             max_seq_len=args.seq_len,
         )
-    # 500M preset: 24 flat MSA2 layers, Engram (3,5-gram) at layers 2 and 4.
+    # 500M preset: recursive 24-block x depth4, Engram (3,5-gram) at layers 2 and 4.
     if getattr(args, "config", None) == "500m":
         from .config import get_500m_config
         return get_500m_config(
             max_seq_len=args.seq_len,
-            param_dtype=getattr(args, "param_dtype", "float32"),
-            compute_dtype=getattr(args, "compute_dtype", "float32"),
+            param_dtype=getattr(args, "param_dtype", "bfloat16"),
+            compute_dtype=getattr(args, "compute_dtype", "bfloat16"),
         )
     # Engram layer: explicit --engram_layers wins; default MSA idx 2 (3:1).
     # For 2:2 ["kda","kda","msa","msa"] pass --engram_layers 3 (2nd MSA).
@@ -353,8 +576,8 @@ def build_config(args) -> MoREConfig:
         engram_layers=_engram_layers,
     )
     # M5 fix: dtype policy - use CLI if provided, else auto bfloat16 on TPU
-    param_dtype = getattr(args, "param_dtype", "float32")
-    compute_dtype = getattr(args, "compute_dtype", "float32")
+    param_dtype = getattr(args, "param_dtype", "bfloat16")
+    compute_dtype = getattr(args, "compute_dtype", "bfloat16")
     # auto-detect TPU for sensible default if user left defaults
     if param_dtype == "float32" and compute_dtype == "float32":
         try:
@@ -435,21 +658,24 @@ def main():
     ap.add_argument("--msa_topk", type=int, default=128, help="MSA2 top-k blocks (budget=Bk*topk=2048, paper)")
     ap.add_argument("--msa_index_dim", type=int, default=128, help="MSA2 index head dim d_I")
     ap.add_argument("--dry_run", action="store_true", help="for 12b: only build config + count params, no training (no local training)")
-    ap.add_argument("--seq_len", type=int, default=512, help="For TPU v5e compile: 1024 <3min, 2048 <5min, 4096 <10min, 8192 ~15-30min, 16384 >2h may hit idle timeout")
-    ap.add_argument("--batch_size", type=int, default=16, help="Must divide #devices when using pmap (no mesh); with --mesh batch is global")
+    ap.add_argument("--seq_len", type=int, default=None, help="start seq len (default: 2048 for --config 500m, else 512); with --seq_schedule log this is the warmup length")
+    ap.add_argument("--seq_final", type=int, default=1000000, help="final seq len for --seq_schedule log (default 1M)")
+    ap.add_argument("--seq_schedule", type=str, default=None, choices=["fixed", "log"], help="seq curriculum: log = geometric growth start->seq_final bucketed by powers of two (default: log for --config 500m, else fixed); attention budget stays msa_block*topk tokens")
+    ap.add_argument("--batch_size", type=int, default=None, help="global batch (default: 8/device multi-device, 16 single); must divide #devices under pmap, data-axis under mesh")
     ap.add_argument("--total_steps", type=int, default=40000)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--lr_min", type=float, default=3e-5)
     ap.add_argument("--warmup_steps", type=int, default=2000)
     ap.add_argument("--grad_clip", type=float, default=1.0)
     ap.add_argument("--weight_decay", type=float, default=0.01)
-    ap.add_argument("--accum", type=int, default=4, help="Grad accum steps; effective tokens = batch*seq*accum")
+    ap.add_argument("--accum", type=int, default=None, help="Grad accum steps (default: 1 multi-device, 4 single); effective tokens = batch*seq*accum")
     ap.add_argument("--aux_coef", type=float, default=0.02, help="MoE load-balancing coef (doubled from 0.01 to fix expert collapse)")
     ap.add_argument("--rec_aux_coef", type=float, default=0.07,
                     help="recursion depth-push aux: pushes router toward deeper loops (restored from 0.03 to 0.07; was 0.1)")
     ap.add_argument("--ce_chunk", type=int, default=32)
-    ap.add_argument("--log_every", type=int, default=1)
+    ap.add_argument("--log_every", type=int, default=10, help="log + host-sync cadence (steps); loss syncs only here to keep TPU dispatch async")
     ap.add_argument("--ckpt_every", type=int, default=1000)
+    ap.add_argument("--ckpt_mode", type=str, default="auto", choices=["auto", "full", "params"], help="checkpoint contents: auto=params-only when free disk <45GB (Kaggle 20GB working), else full; params-only resume loses Adam moments (brief relearn)")
     ap.add_argument("--gen_every", type=int, default=1000)
     ap.add_argument("--gen_prompt", type=str, default="Once upon a time,")
     ap.add_argument("--gen_len", type=int, default=32)
@@ -461,6 +687,7 @@ def main():
     ap.add_argument("--max_tokens", type=int, default=None)
     ap.add_argument("--stream", action="store_true",
                     help="process the dataset one parquet shard at a time (peak RAM = 1 shard)")
+    ap.add_argument("--rolling_window", type=int, default=4, help="TinyStories stream: rolling window of tokenized shards in RAM (0=legacy load-all stream_iter; background tokenization prefetch)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--no-remat", action="store_true",
                     help="disable gradient rematerialization (default: on, bounds HBM)")
@@ -500,10 +727,10 @@ def main():
     ap.add_argument("--smollm2_overlap", type=int, default=1, help="overlap shards kept across window slide (default 1)")
     ap.add_argument("--smollm2_no_shuffle", action="store_true", help="disable shuffle for sliding order (default shuffled)")
     # --- Dtype (M5) ---
-    ap.add_argument("--param_dtype", type=str, default="float32", choices=["float32","bfloat16","float16"],
-                    help="param storage dtype (float32 default; bfloat16 on TPU for HBM/throughput)")
-    ap.add_argument("--compute_dtype", type=str, default="float32", choices=["float32","bfloat16","float16"],
-                    help="matmul compute dtype (rmsnorm always float32); auto bf16 on TPU if left default")
+    ap.add_argument("--param_dtype", type=str, default="bfloat16", choices=["float32","bfloat16","float16"],
+                    help="param storage dtype (bfloat16 default)")
+    ap.add_argument("--compute_dtype", type=str, default="bfloat16", choices=["float32","bfloat16","float16"],
+                    help="matmul compute dtype (bfloat16 default; rmsnorm always float32)")
     # --- Mesh for pjit (M4) ---
     ap.add_argument("--mesh", type=str, default=None,
                     help="pjit mesh shape like '2' (data) or '2,4' (data,model); enables FSDP sharding for H>=1024")
@@ -535,17 +762,33 @@ def main():
     os.makedirs(args.out_dir, exist_ok=True)
     log_path = os.path.join(args.out_dir, "train.log")
 
-    # JAX compilation cache must be set BEFORE first jit — warn if set late
+    # Compilation cache dir was set pre-import (top of file); pull the shared
+    # zip from HF before first compile so this session reuses prior kernels.
     cache_dir = os.environ.get("JAX_COMPILATION_CACHE_DIR", "")
-    if cache_dir:
-        print(f"  [cache] JAX_COMPILATION_CACHE_DIR={cache_dir}")
-    else:
-        print(f"  [cache] WARNING: JAX_COMPILATION_CACHE_DIR not set — first compile will be slow. Set env before 'import jax' for caching.")
-        # set a default to allow second-run caching even if set late
-        os.environ["JAX_COMPILATION_CACHE_DIR"] = "/tmp/jax_cache"
-        os.makedirs("/tmp/jax_cache", exist_ok=True)
+    print(f"  [cache] JAX_COMPILATION_CACHE_DIR={cache_dir}")
+    _hf_repo = os.environ.get("HF_CKPT_REPO", "")
+    _hf_token = os.environ.get("HF_TOKEN", "")
+    if _hf_repo and _hf_token:
+        _hf_download_cache(cache_dir, _hf_repo, _hf_token)
 
     devices = jax.devices()
+    # Resolve seq-start / schedule (500m: 2k warmup -> 1M log; else fixed 512).
+    if args.seq_len is None:
+        args.seq_len = 2048 if args.config == "500m" else 512
+    if args.seq_schedule is None:
+        args.seq_schedule = "log" if args.config == "500m" else "fixed"
+    # Machine-adaptive policy from measured resources (Kaggle v5e-8 host:
+    # 20GB working disk, RAM/CPU vary by VM allocation — measured, not assumed).
+    try:
+        import shutil as _shutil
+        _du = _shutil.disk_usage(os.getcwd())
+        _free_gb = _du.free / 1e9
+        _ram_gb = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 1e9
+        print(f"  [resources] cpu={os.cpu_count()} ram~{_ram_gb:.1f}GB disk_free={_free_gb:.1f}GB/{_du.total/1e9:.1f}GB cwd={os.getcwd()}", flush=True)
+    except Exception:
+        _free_gb = 999.0
+    _include_opt = (args.ckpt_mode == "full") or (args.ckpt_mode == "auto" and _free_gb >= 45)
+    print(f"  [ckpt] mode={'full' if _include_opt else 'params-only'} (free disk {_free_gb:.1f}GB; latest-2; HF direct {'on' if (_hf_repo and _hf_token) else 'off'})", flush=True)
     # Single-process guard (defense in depth; the notebook also lockfiles):
     # refuse to train if another live `python -m jax_mokre.train` exists on
     # this VM, since concurrent trains contend for the same TPU HBM.
@@ -576,45 +819,54 @@ def main():
               flush=True)
     except Exception as _e:
         print(f"  [guard] sibling check skipped ({_e})", flush=True)
-    # FSDP/pjit handles data sharding itself — don't also pmap-reshape when mesh is set
-    dist = len(devices) > 1 and not getattr(args, "mesh", None)
-    if getattr(args, "mesh", None):
-        print(f"  [dist] mesh set — using pjit/FSDP, pmap dist disabled (dist={dist})")
-    else:
-        print(f"JAX devices: {devices}  dist={dist}")
-        if args.seq_len > 4096 and args.batch_size > 8:
-            print(f"  [compile] WARNING: seq_len={args.seq_len} with batch {args.batch_size} will compile slowly (>20min). Consider --seq_len 2048 --batch_size 32 for fast compile, or auto chunk scaling will help but still heavy.")
-
-    # Optional mesh for pjit path (M4): --mesh 2,4 -> (data=2, model=4)
-    # For short seq (<=2048), data-only sharding OOMs with 35G HBM (pmap is 8x more efficient)
-    # so auto-fallback to pmap for --mesh 8 with short seq.
+    # Mesh: explicit --mesh wins; otherwise auto DP+FSDP on >=8 devices.
+    # v5e-8 = 16 devices, 128GiB total HBM (16GiB/chip): replicated bf16
+    # states (~29GB incl. grad buffer for this ~2.9B preset) cannot fit a
+    # chip, so FSDP (model axis) is required. Auto: model=min(8,ndev),
+    # data=ndev//model (16 dev -> data2 x model8, states ~3.7GB/device).
     mesh = None
     if getattr(args, "mesh", None):
-        # auto-fallback: data-only mesh + short seq -> use pmap instead (saves HBM)
-        if args.mesh.strip() == "8" and args.seq_len <= 2048:
-            print(f"  [mesh] auto-fallback: --mesh 8 with seq_len={args.seq_len} would OOM 35G (pjit data-only); using pmap instead (dist). Use --mesh 2,4 or no mesh for short seq.")
+        try:
+            from jax.sharding import Mesh
+            devs = np.array(jax.devices())
+            dims = [int(x) for x in args.mesh.split(",")]
+            if len(dims) == 1:
+                mesh = Mesh(devs.reshape(dims[0]), ("data",))
+            elif len(dims) == 2:
+                mesh = Mesh(devs.reshape(dims[0], dims[1]), ("data", "model"))
+            else:
+                raise ValueError("mesh must be like '2' or '2,4'")
+            print(f"  [mesh] {mesh.axis_names} shape {mesh.shape}")
+        except Exception as e:
+            print(f"  [mesh] failed to create mesh {args.mesh}: {e}")
             mesh = None
-        else:
-            try:
-                from jax.sharding import Mesh
-                devs = np.array(jax.devices())
-                dims = [int(x) for x in args.mesh.split(",")]
-                if len(dims) == 1:
-                    mesh = Mesh(devs.reshape(dims[0]), ("data",))
-                elif len(dims) == 2:
-                    mesh = Mesh(devs.reshape(dims[0], dims[1]), ("data", "model"))
-                else:
-                    raise ValueError("mesh must be like '2' or '2,4'")
-                print(f"  [mesh] {mesh.axis_names} shape {mesh.shape}")
-            except Exception as e:
-                print(f"  [mesh] failed to create mesh {args.mesh}: {e}")
-                mesh = None
-        # Recompute dist if we fell back from mesh 8
-        if mesh is None and getattr(args, "mesh", None):
-            dist = len(devices) > 1
-            print(f"  [dist] fallback active — dist={dist} (pmap will handle sharding)")
-            # clear mesh arg so later code uses pmap path
             args.mesh = None
+    elif len(devices) >= 8:
+        try:
+            from jax.sharding import Mesh
+            devs = np.array(jax.devices())
+            _md = min(8, len(devices))
+            mesh = Mesh(devs.reshape(len(devices) // _md, _md), ("data", "model"))
+            print(f"  [mesh] auto DP+FSDP {mesh.axis_names} shape {mesh.shape} on {len(devices)} devices (128GiB HBM slice: FSDP required, replicated states ~29GB/chip would OOM)")
+        except Exception as e:
+            print(f"  [mesh] auto mesh failed ({e}); falling back to pmap DP")
+            mesh = None
+    dist = len(devices) > 1 and mesh is None
+    print(f"JAX devices: {devices}  dist(pmap)={dist} mesh={mesh.axis_names if mesh else None}")
+    # Device-aware batch/accum defaults (explicit flags win): per-data-shard
+    # batch 8 bounds remat checkpoints (97 layer inputs for recursive-24);
+    # accum targets ~262k tok/update.
+    _data_deg = mesh.shape["data"] if (mesh is not None and "data" in mesh.axis_names) else len(devices)
+    if args.batch_size is None:
+        args.batch_size = 16 * _data_deg if len(devices) > 1 else 16
+    if args.accum is None:
+        _tok = max(args.batch_size * args.seq_len, 1)
+        args.accum = int(min(16, max(1, round(262144 / _tok))))
+    if mesh is not None and _data_deg > 1 and args.batch_size % _data_deg != 0:
+        raise SystemExit(f"--batch_size {args.batch_size} must be divisible by data degree {_data_deg}")
+    print(f"  [batch] global={args.batch_size} data_deg={_data_deg} per_data_shard={args.batch_size // max(_data_deg, 1)} accum={args.accum} seq={args.seq_len} tok/update={args.batch_size * args.seq_len * args.accum:,}")
+    if args.seq_len > 4096 and args.batch_size > 8:
+        print(f"  [compile] WARNING: seq_len={args.seq_len} with batch {args.batch_size} will compile slowly (>20min). Consider --seq_len 2048 --batch_size 32 for fast compile, or auto chunk scaling will help but still heavy.")
 
     cfg = build_config(args)
     print(f"Config: hidden={cfg.hidden_size} heads={cfg.num_attention_heads} "
@@ -670,10 +922,18 @@ def main():
 
     rng = jax.random.PRNGKey(args.seed)
 
-    if args.resume and os.path.exists(args.resume):
-        st = load_state(args.resume)
+    if args.resume and (os.path.exists(args.resume) or args.resume.startswith("hf:")):
+        if args.resume.startswith("hf:"):
+            _spec = args.resume[3:]
+            if ":" in _spec and _spec.rsplit(":", 1)[1].isdigit():
+                _repo_s, _step_s = _spec.rsplit(":", 1)
+                st = hf_load_state(_repo_s, _hf_token, int(_step_s))
+            else:
+                st = hf_load_state(_spec, _hf_token, None)
+        else:
+            st = load_state(args.resume)
         params = st["params"]
-        opt_state = st["opt_state"]
+        opt_state = st.get("opt_state")  # None for params-only ckpts -> fresh opt below
         start_step = st["step"] + 1
         rng = st["key"]
         # L4: if checkpoint has config_obj, optionally verify compatibility
@@ -709,25 +969,23 @@ def main():
 
     # Choose pjit vs pmap path
     if mesh is not None:
-        step_fn = make_train_step_pjit(cfg, opt, args.ce_chunk, mesh=mesh, remat=not args.no_remat)
-        # Optionally shard params for pjit (best-effort)
-        if len(mesh.devices) > 1:
-            try:
-                from jax.sharding import PartitionSpec as P, NamedSharding
-                # Shard params eagerly for pjit
-                param_shardings = _make_param_shardings(params, mesh)
-                params = jax.device_put(params, param_shardings)
-                opt_state = jax.device_put(opt_state, jax.tree_util.tree_map(lambda _: NamedSharding(mesh, P()), opt_state) if hasattr(opt_state, "_fields") else opt_state)
-                print(f"  [pjit] params sharded on mesh {mesh.axis_names}")
-            except Exception as e:
-                print(f"  [pjit] shard put failed ({e}), using replicated")
+        step_fn = make_train_step_pjit(cfg, opt, args.ce_chunk, mesh=mesh, remat=not args.no_remat,
+                                       params=params, opt_state=opt_state)
+        try:
+            params = jax.device_put(params, _make_shardings(params, mesh))
+            opt_state = jax.device_put(opt_state, _make_shardings(opt_state, mesh))
+            jax.block_until_ready((params, opt_state))
+            print(f"  [pjit] params+opt sharded (FSDP) on mesh {mesh.axis_names}")
+        except Exception as e:
+            print(f"  [pjit] shard put failed ({e}); first step will reshard")
     else:
         step_fn = make_train_step(cfg, opt, args.ce_chunk, dist, remat=not args.no_remat)
-    gen_fn = make_gen_step(cfg)
+    gen_fn = make_gen_step(cfg, _make_shardings(params, mesh) if mesh is not None else None, mesh)
 
     from transformers import GPT2TokenizerFast
     tokenizer = GPT2TokenizerFast.from_pretrained("gpt2")
 
+    _make_data_iter = None  # set for token-array sources (seq-schedule recreatable)
     if args.smollm:
         subsets = [s.strip() for s in args.smollm_subsets.split(",") if s.strip()]
         weights = None
@@ -775,8 +1033,13 @@ def main():
                                             max_files_total=args.smollm_max_files)
             n_shards = len(shards)
             steps_per_shard = max(int(np.ceil(args.total_steps / n_shards)), 1)
-            data_iter = D.stream_iter(shards, args.batch_size, args.seq_len,
-                                      steps_per_shard)
+            if n_shards == 1:  # single shard (e.g. cosmopedia 100k): recreatable for seq curriculum
+                _sm_rng = np.random.default_rng(args.seed + 999)
+                _make_data_iter = lambda seq, batch: D.make_iter(shards[0], batch, seq, rng=_sm_rng)
+                data_iter = _make_data_iter(args.seq_len, args.batch_size)
+            else:
+                data_iter = D.stream_iter(shards, args.batch_size, args.seq_len,
+                                          steps_per_shard)
             print(f"Dataset: smollm-corpus streamed across {n_shards} shard(s), "
                   f"{steps_per_shard} steps/shard (uniform interleave)")
     elif args.fineweb:
@@ -807,26 +1070,38 @@ def main():
             print(f"Dataset: EleutherAI/SmolLM2-135M-10B streamed across {n_shards} shard(s) offset={args.smollm2_offset} reuse={args.smollm2_reuse_cache}, {steps_per_shard} steps/shard (~10B tokens, 85 shards disk-friendly 3-4 at a time)")
     elif args.synthetic:
         rngd = np.random.default_rng(args.seed)
-        tokens = rngd.integers(0, cfg.vocab_size, size=100_000, dtype=np.uint16)
-        data_iter = D.make_iter(tokens, args.batch_size, args.seq_len)
+        tokens = rngd.integers(0, cfg.vocab_size, size=8_000_000, dtype=np.uint16)
+        _make_data_iter = lambda seq, batch: D.make_iter(tokens, batch, seq, rng=rngd)
+        data_iter = _make_data_iter(args.seq_len, args.batch_size)
         print("Dataset: synthetic")
     else:
         if args.stream:
-            shards = D.ensure_shards(args.split, tokenizer, args.data_dir,
-                                     max_files=args.max_files,
-                                     max_stories=args.max_stories)
-            n_shards = len(shards)
-            steps_per_shard = max(int(np.ceil(args.total_steps / n_shards)), 1)
-            data_iter = D.stream_iter(shards, args.batch_size, args.seq_len,
-                                      steps_per_shard)
-            print(f"Dataset: {args.split} streamed across {n_shards} shard(s), "
-                  f"{steps_per_shard} steps/shard")
+            if args.rolling_window and args.rolling_window > 0:
+                data_iter = D.rolling_window_iter(
+                    args.split, tokenizer, args.data_dir, args.batch_size, args.seq_len,
+                    args.total_steps, window=args.rolling_window,
+                    rng=np.random.default_rng(args.seed), max_files=args.max_files,
+                    delete_on_evict=(_free_gb < 30))
+                print(f"Dataset: {args.split} ROLLING window={args.rolling_window} "
+                      f"delete_on_evict={_free_gb < 30} (bg tokenize, mmap window, parquet blobs deleted)")
+            else:
+                shards = D.ensure_shards(args.split, tokenizer, args.data_dir,
+                                         max_files=args.max_files,
+                                         max_stories=args.max_stories)
+                n_shards = len(shards)
+                steps_per_shard = max(int(np.ceil(args.total_steps / n_shards)), 1)
+                data_iter = D.stream_iter(shards, args.batch_size, args.seq_len,
+                                          steps_per_shard)
+                print(f"Dataset: {args.split} streamed across {n_shards} shard(s), "
+                      f"{steps_per_shard} steps/shard")
         else:
             tokens = D.ensure_tokens(args.split, tokenizer, args.data_dir,
                                      max_files=args.max_files,
                                      max_stories=args.max_stories,
                                      max_tokens=args.max_tokens)
-            data_iter = D.make_iter(tokens, args.batch_size, args.seq_len)
+            _data_rng = np.random.default_rng(args.seed + 12345)
+            _make_data_iter = lambda seq, batch: D.make_iter(tokens, batch, seq, rng=_data_rng)
+            data_iter = _make_data_iter(args.seq_len, args.batch_size)
             print(f"Dataset: {args.split} tokens={tokens.shape[0]:,}")
 
     per = max(args.batch_size // len(devices), 1)
@@ -898,8 +1173,41 @@ def main():
     _ka_thread.start()
     # No dummy compile — first real step will compile. Heartbeat will be stopped after first step completes.
 
+    # Seq curriculum (log): bucketed seq_len grows start->seq_final; batch
+    # shrinks to keep ~16k tokens/data-shard/step, and seqs >16k/shard are
+    # consumed in <=16k-token chunks (attention budget stays
+    # msa_block*topk=2048 tok/query; chunks are independent windows).
+    _chunk_queue = []
+    _cur_bucket = None
+    _seq_warned = False
+    _seq_counter = 0  # sequences drawn (for short-context replay cadence)
     while step < args.total_steps:
-        x, y = next(data_iter)
+        if not _chunk_queue:
+            if args.seq_schedule == "log" and _make_data_iter is not None:
+                _prog = min(max((step - start_step) / max(args.total_steps - start_step, 1), 0.0), 1.0)
+                _bucket = _seq_bucket(_prog, args.seq_len, args.seq_final)
+                # Strategic replay: every 8th sequence stays at warmup length
+                # so short-context skill (where most general learning happens)
+                # is not forgotten while the window extends.
+                _replay = (_seq_counter % 8 == 7)
+                if _replay:
+                    _bucket = args.seq_len
+                _batch = _data_deg * max(1, 32768 // _bucket)
+                if _bucket != _cur_bucket:
+                    if not _replay:
+                        print(f"  [seq] step={step} seq_len {_cur_bucket}->{_bucket} batch={_batch} (attention budget {cfg.msa_block_size * cfg.msa_topk} tok fixed)", flush=True)
+                    data_iter = _make_data_iter(_bucket, _batch)
+                    _cur_bucket = _bucket
+                _seq_counter += 1
+            elif args.seq_schedule == "log" and not _seq_warned:
+                print(f"  [seq] WARNING stream/sliding source not recreatable; seq pinned at {args.seq_len} (log schedule needs token-array source)", flush=True)
+                _seq_warned = True
+            _x, _y = next(data_iter)
+            _S = _x.shape[1]
+            _per_shard = max(_x.shape[0] // max(_data_deg, 1), 1)
+            _C = max(1024, 32768 // _per_shard)
+            _chunk_queue = [(_x[:, _i:_i + _C], _y[:, _i:_i + _C]) for _i in range(0, _S, _C)]
+        x, y = _chunk_queue.pop(0)
         # Mesh (pjit/FSDP) handles sharding via NamedSharding, keep (B,S) 2D; pmap uses (devices, per, S) 3D
         if mesh is not None:
             # keep 2D (B=8, S=16384) — device_put with data_sharding will shard axis 0 across mesh['data']
@@ -925,62 +1233,87 @@ def main():
             _stop_ka.set()
             print(f"  [compile] first step compiled in {time.time()-_compile_t0:.1f}s, heartbeat stopped", flush=True)
 
-        loss_v = float(np.asarray(loss).mean())
-        if np.isfinite(loss_v):
-            last_good = (params, opt_state)
-        else:
-            params, opt_state = last_good
-            args.lr = max(args.lr * 0.5, 1e-6)
-            print(f"  !! NaN at step {step}: loss={loss_v}; lr halved to {args.lr}")
-            with open(log_path, "a") as f:
-                f.write(f"step={step} loss=NaN lr_halved lr={args.lr:.2e}\n")
-
-        losses.append(loss_v)
+        # Host-sync only at log/ckpt/gen cadence: float(loss) every step
+        # forces a device->host sync per step and serializes TPU dispatch.
+        # NaN recovery likewise checks at sync points only.
         step += 1
-
-        if step % args.log_every == 0 or step == start_step + 1:
-            # t0 may span several steps: count exact micro-steps since last log
-            tok_per_s = step_tokens * max(step - t0_steps, 1) / max(time.time() - t0, 1e-6)
-            breakdown = None
-            # H2: decomposed aux logging (only single-device to avoid pmap overhead)
-            if not dist:
-                try:
-                    _, _, _, breakdown = M.forward(cfg, params, x, training=True, return_aux_breakdown=True)
-                except Exception:
-                    breakdown = None
-            log(step, loss_v, float(np.asarray(aux).mean()),
-                lr, tok_per_s, breakdown)
-            t0 = time.time()
-            t0_steps = step
+        _sync = (step % args.log_every == 0 or step == start_step + 1
+                 or step % args.ckpt_every == 0 or step % args.gen_every == 0)
+        if _sync:
+            loss_v = float(np.asarray(loss).mean())
+            if np.isfinite(loss_v):
+                last_good = (params, opt_state)
+            else:
+                params, opt_state = last_good
+                args.lr = max(args.lr * 0.5, 1e-6)
+                print(f"  !! NaN at step {step}: loss={loss_v}; lr halved to {args.lr}")
+                with open(log_path, "a") as f:
+                    f.write(f"step={step} loss=NaN lr_halved lr={args.lr:.2e}\n")
+            losses.append(loss_v)
+            if step % args.log_every == 0 or step == start_step + 1:
+                # t0 may span several steps: count exact micro-steps since last log
+                tok_per_s = x.size * max(step - t0_steps, 1) / max(time.time() - t0, 1e-6)  # x.size = tokens/chunk-step (varies with seq schedule)
+                breakdown = None
+                # H2: decomposed aux logging (only single-device to avoid pmap overhead)
+                if not dist and mesh is None:
+                    try:
+                        _, _, _, breakdown = M.forward(cfg, params, x, training=True, return_aux_breakdown=True)
+                    except Exception:
+                        breakdown = None
+                log(step, loss_v, float(np.asarray(aux).mean()),
+                    lr, tok_per_s, breakdown)
+                t0 = time.time()
+                t0_steps = step
 
         if step % args.ckpt_every == 0:
-            _ckpt_path = os.path.join(args.out_dir, f"ckpt_{step}.pkl")
-            save_state(_ckpt_path, cfg,
-                       params,
-                       opt_state, step, rng)
-            # publish to the Hub so the NEXT Kaggle version resumes from here
-            hf_publish(_ckpt_path,
-                       os.environ.get("HF_CKPT_REPO", ""),
-                       os.environ.get("HF_TOKEN", ""))
-            # rotation: each ckpt is ~3-4GB (params+Adam); keep newest 2 so a
-            # 218k-step run with ckpt_every=1400 (~156 ckpts) can't fill disk.
-            try:
-                import glob as _g2
-                import re as _re2
-                def _cs(_p):
-                    _m = _re2.search(r"ckpt_(\d+)\.pkl", _p)
-                    return int(_m.group(1)) if _m else -1
-                _all = sorted(_g2.glob(os.path.join(args.out_dir, "ckpt_*.pkl")),
-                              key=_cs)
-                for _old in _all[:-2]:
+            if _hf_repo and _hf_token:
+                # Direct-to-HF: stream full state to hub in background;
+                # nothing is ever written to local disk.
+                import threading as _th3
+                def _up_dir(_step=step):
                     try:
-                        os.remove(_old)
-                        print(f"  [ckpt] rotated out {os.path.basename(_old)}",
-                              flush=True)
-                    except OSError:
-                        pass
-            except Exception as _e:
-                print(f"  [ckpt] rotation skipped ({_e})", flush=True)
+                        hf_save_state_direct(_hf_repo, _hf_token, cfg, params, opt_state, _step, rng, include_opt=_include_opt)
+                    except Exception as e:
+                        print(f"  [hf-ckpt] direct save failed ({type(e).__name__}: {str(e)[:160]})", flush=True)
+                _th3.Thread(target=_up_dir, daemon=True).start()
+                _hf_upload_cache_async(cache_dir, _hf_repo, _hf_token)
+            else:
+                _ckpt_path = os.path.join(args.out_dir, f"ckpt_{step}.pkl")
+                # Bound disk BEFORE writing (atomic tmp doubles transient size):
+                # prune to latest-1 first so peak = old + tmp <= 2 files.
+                try:
+                    import glob as _gp2
+                    import re as _rp2
+                    def _cs2(_p):
+                        _m = _rp2.search(r"ckpt_(\d+)\.pkl$", _p)
+                        return int(_m.group(1)) if _m else -1
+                    _pre = sorted(_gp2.glob(os.path.join(args.out_dir, "ckpt_*.pkl")), key=_cs2)
+                    while len(_pre) >= 2:
+                        try:
+                            os.remove(_pre.pop(0))
+                        except OSError:
+                            pass
+                except Exception:
+                    pass
+                save_state(_ckpt_path, cfg, params, opt_state, step, rng, include_opt=_include_opt)
+                # Local rotation: keep newest 2 on disk.
+                try:
+                    import glob as _g2
+                    import re as _re2
+                    def _cs(_p):
+                        _m = _re2.search(r"ckpt_(\d+)\.pkl", _p)
+                        return int(_m.group(1)) if _m else -1
+                    _all = sorted(_g2.glob(os.path.join(args.out_dir, "ckpt_*.pkl")),
+                                  key=_cs)
+                    for _old in _all[:-2]:
+                        try:
+                            os.remove(_old)
+                            print(f"  [ckpt] rotated out {os.path.basename(_old)}",
+                                  flush=True)
+                        except OSError:
+                            pass
+                except Exception as _e:
+                    print(f"  [ckpt] rotation skipped ({_e})", flush=True)
 
         if step % args.gen_every == 0:
             sample(step)
@@ -988,9 +1321,12 @@ def main():
         if step >= args.total_steps:
             break
 
-    save_state(os.path.join(args.out_dir, "final.pkl"), cfg,
-               params,
-               opt_state, step, rng)
+    if _hf_repo and _hf_token:
+        hf_save_state_direct(_hf_repo, _hf_token, cfg, params, opt_state, step, rng, include_opt=_include_opt)  # blocking: session ending
+        _hf_upload_cache_async(cache_dir, _hf_repo, _hf_token)
+    else:
+        _final_path = os.path.join(args.out_dir, "final.pkl")
+        save_state(_final_path, cfg, params, opt_state, step, rng, include_opt=_include_opt)
     print(f"Done. {step} steps. final avg loss (last 50): {np.mean(losses[-50:]):.4f}")
 
 
